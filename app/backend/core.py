@@ -1,0 +1,466 @@
+# -*- coding: utf-8 -*-
+"""TyporaLite 核心逻辑：设置、文件系统、导出（与 UI 框架解耦）。"""
+from __future__ import annotations
+
+import base64
+import json
+import mimetypes
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+APP_NAME = "TyporaLite"
+APP_VERSION = "1.0.0"
+
+MD_EXTS = {".md", ".markdown", ".mdown", ".mkd", ".mdx", ".txt"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico", ".avif"}
+HIDDEN_NAMES = {"node_modules", "__pycache__", ".git", ".svn", ".hg", ".idea", ".vscode", "$RECYCLE.BIN", "System Volume Information"}
+
+DEFAULT_SETTINGS = {
+    "theme": "system",            # system | light | dark
+    "codeThemeLight": "github",
+    "codeThemeDark": "github-dark",
+    "fontSize": 16,
+    "lineHeight": 1.72,
+    "editorWidth": 860,
+    "autoSave": True,
+    "autoSaveDelay": 1500,
+    "sidebarVisible": True,
+    "sidebarTab": "files",        # files | outline
+    "sidebarWidth": 264,
+    "typewriter": False,
+    "spellcheck": False,
+    "showLineNumber": False,
+    "imageFolder": "assets",
+    "recentFiles": [],
+    "pinnedFiles": [],
+    "lastFolder": "",
+    "window": {"width": 1320, "height": 860, "maximized": False},
+}
+
+
+def resource_dir() -> Path:
+    """打包后指向解包目录，开发时指向 app/ 目录。"""
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+    return Path(__file__).resolve().parent.parent
+
+
+def web_dir() -> Path:
+    return resource_dir() / "web"
+
+
+def data_dir() -> Path:
+    base = os.environ.get("APPDATA") or str(Path.home())
+    d = Path(base) / APP_NAME
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def settings_file() -> Path:
+    return data_dir() / "settings.json"
+
+
+class Settings:
+    """线程安全的设置读写。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._data = dict(DEFAULT_SETTINGS)
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            raw = json.loads(settings_file().read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                merged = dict(DEFAULT_SETTINGS)
+                merged.update({k: v for k, v in raw.items() if k in DEFAULT_SETTINGS})
+                if isinstance(merged.get("window"), dict):
+                    w = dict(DEFAULT_SETTINGS["window"])
+                    w.update(merged["window"])
+                    merged["window"] = w
+                self._data = merged
+        except Exception:
+            pass
+
+    def save(self) -> None:
+        with self._lock:
+            try:
+                tmp = settings_file().with_suffix(".tmp")
+                tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp, settings_file())
+            except Exception:
+                pass
+
+    def get(self) -> dict:
+        with self._lock:
+            return json.loads(json.dumps(self._data))
+
+    def update(self, patch: dict) -> dict:
+        with self._lock:
+            for k, v in (patch or {}).items():
+                if k in DEFAULT_SETTINGS:
+                    if k == "window" and isinstance(v, dict):
+                        w = dict(self._data.get("window") or {})
+                        w.update(v)
+                        self._data["window"] = w
+                    else:
+                        self._data[k] = v
+            self.save()
+            return self.get()
+
+    def add_recent(self, path: str) -> list:
+        with self._lock:
+            p = str(path)
+            recent = [x for x in self._data.get("recentFiles", []) if x != p]
+            recent.insert(0, p)
+            self._data["recentFiles"] = recent[:24]
+            self.save()
+            return list(self._data["recentFiles"])
+
+    def remove_recent(self, path: str) -> list:
+        with self._lock:
+            recent = [x for x in self._data.get("recentFiles", []) if x != path]
+            self._data["recentFiles"] = recent
+            self.save()
+            return list(recent)
+
+
+# --------------------------------------------------------------------------- #
+# 文件读写
+# --------------------------------------------------------------------------- #
+
+def _norm(path: str) -> str:
+    return os.path.abspath(os.path.expanduser(path))
+
+
+def read_text_file(path: str) -> dict:
+    p = Path(_norm(path))
+    if not p.exists():
+        raise FileNotFoundError(str(p))
+    if p.is_dir():
+        raise IsADirectoryError(str(p))
+    raw = p.read_bytes()
+    text = None
+    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        text = raw.decode("utf-8", errors="replace")
+    st = p.stat()
+    return {
+        "path": str(p),
+        "name": p.name,
+        "dir": str(p.parent),
+        "content": text,
+        "mtime": st.st_mtime,
+        "size": st.st_size,
+    }
+
+
+def write_text_file(path: str, content: str) -> dict:
+    p = Path(_norm(path))
+    p.parent.mkdir(parents=True, exist_ok=True)
+    # 保留原文件的行尾风格：若原文件以 CRLF 为主则继续使用 CRLF
+    data = content
+    if p.exists():
+        try:
+            old = p.read_bytes()
+            if old.count(b"\r\n") > old.count(b"\n") / 2 and "\r\n" not in data:
+                data = data.replace("\n", "\r\n")
+        except Exception:
+            pass
+    p.write_text(data, encoding="utf-8", newline="")
+    st = p.stat()
+    return {"path": str(p), "mtime": st.st_mtime, "size": st.st_size}
+
+
+def list_tree(dir_path: str) -> dict:
+    d = Path(_norm(dir_path))
+    if not d.exists() or not d.is_dir():
+        raise FileNotFoundError(str(d))
+    dirs, files = [], []
+    try:
+        entries = list(d.iterdir())
+    except PermissionError:
+        entries = []
+    for e in entries:
+        name = e.name
+        if name.startswith(".") or name in HIDDEN_NAMES:
+            continue
+        try:
+            is_dir = e.is_dir()
+        except OSError:
+            continue
+        if is_dir:
+            dirs.append({"name": name, "path": str(e), "isDir": True})
+        else:
+            ext = e.suffix.lower()
+            if ext in MD_EXTS:
+                files.append({"name": name, "path": str(e), "isDir": False, "ext": ext})
+    dirs.sort(key=lambda x: x["name"].lower())
+    files.sort(key=lambda x: x["name"].lower())
+    return {"path": str(d), "name": d.name, "children": dirs + files}
+
+
+_BAD_NAME = re.compile(r'[\\/:*?"<>|]')
+
+
+def create_entry(dir_path: str, name: str, is_dir: bool = False) -> dict:
+    name = (name or "").strip()
+    if not name or _BAD_NAME.search(name) or name in (".", ".."):
+        raise ValueError("名称不合法")
+    d = Path(_norm(dir_path))
+    if not d.is_dir():
+        raise FileNotFoundError(str(d))
+    target = d / name
+    if target.exists():
+        raise FileExistsError(str(target))
+    if is_dir:
+        target.mkdir(parents=False)
+    else:
+        if not Path(name).suffix:
+            target = target.with_suffix(".md")
+        if target.exists():
+            raise FileExistsError(str(target))
+        target.write_text("", encoding="utf-8")
+    return {"path": str(target), "name": target.name, "isDir": is_dir}
+
+
+def rename_entry(path: str, new_name: str) -> dict:
+    new_name = (new_name or "").strip()
+    if not new_name or _BAD_NAME.search(new_name) or new_name in (".", ".."):
+        raise ValueError("名称不合法")
+    src = Path(_norm(path))
+    if not src.exists():
+        raise FileNotFoundError(str(src))
+    dst = src.with_name(new_name)
+    if dst.exists():
+        raise FileExistsError(str(dst))
+    src.rename(dst)
+    return {"path": str(dst), "name": dst.name, "isDir": dst.is_dir()}
+
+
+def delete_entry(path: str) -> dict:
+    import shutil
+
+    p = Path(_norm(path))
+    if not p.exists():
+        raise FileNotFoundError(str(p))
+    if p.is_dir():
+        shutil.rmtree(p)
+    else:
+        p.unlink()
+    return {"ok": True}
+
+
+def save_upload(doc_dir: str, filename: str, data: bytes, folder: str = "assets") -> dict:
+    """保存粘贴/拖入的图片到文档目录下的 assets 文件夹。"""
+    if not doc_dir or not Path(doc_dir).is_dir():
+        raise FileNotFoundError("文档目录不存在")
+    safe = re.sub(r'[\\/:*?"<>|]+', "_", os.path.basename(filename or "image.png")).strip() or "image.png"
+    target_dir = Path(doc_dir) / (folder or "assets")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    stem, suffix = os.path.splitext(safe)
+    if not suffix:
+        suffix = ".png"
+    candidate = target_dir / f"{stem}{suffix}"
+    idx = 1
+    while candidate.exists():
+        candidate = target_dir / f"{stem}-{idx}{suffix}"
+        idx += 1
+    candidate.write_bytes(data)
+    rel = f"{(folder or 'assets').strip('/').replace(chr(92), '/')}/{candidate.name}"
+    return {"path": rel, "abs": str(candidate), "name": candidate.name}
+
+
+# --------------------------------------------------------------------------- #
+# 导出
+# --------------------------------------------------------------------------- #
+
+def _read_css(name: str) -> str:
+    try:
+        return (web_dir() / name).read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
+def _katex_css_inline() -> str:
+    css_path = web_dir() / "vendor/vditor/dist/js/katex/katex.min.css"
+    if not css_path.exists():
+        return ""
+    css = css_path.read_text(encoding="utf-8", errors="replace")
+    fonts_dir = css_path.parent / "fonts"
+
+    def repl(m: "re.Match[str]") -> str:
+        raw = m.group(1).strip().strip("'\"")
+        fname = os.path.basename(raw)
+        f = fonts_dir / fname
+        if not f.exists():
+            return m.group(0)
+        ext = f.suffix.lower()
+        mime = {".woff2": "font/woff2", ".woff": "font/woff", ".ttf": "font/ttf"}.get(ext, "application/octet-stream")
+        b64 = base64.b64encode(f.read_bytes()).decode("ascii")
+        return f"url(data:{mime};base64,{b64})"
+
+    return re.sub(r"url\(([^)]+)\)", repl, css)
+
+
+def _fix_export_images(html: str, doc_dir: str) -> str:
+    """把本地图片/链接地址转为 file:/// 绝对地址，保证导出文件独立可用。"""
+    if not doc_dir:
+        return html
+
+    def repl(m: "re.Match[str]") -> str:
+        attr, src = m.group(1), m.group(2)
+        if re.match(r"^(https?:|data:|file:|blob:|mailto:|#|javascript:)", src, re.I):
+            return m.group(0)
+        raw = src.split("#")[0].split("?")[0]
+        if not raw:
+            return m.group(0)
+        if raw.startswith("/fs/"):
+            # 前端把 Windows 绝对路径图片改写为 /fs/C:/... 用于显示
+            candidate = Path(raw[4:])
+        elif raw.startswith("/"):
+            candidate = Path(raw[1:])
+            if not candidate.is_absolute():
+                candidate = Path(doc_dir) / raw[1:]
+        else:
+            candidate = Path(doc_dir) / raw
+        try:
+            if candidate.is_file():
+                return f'{attr}="file:///{quote(str(candidate).replace(chr(92), "/"))}"'
+        except OSError:
+            pass
+        return m.group(0)
+
+    return re.sub(r'(src|href)="([^"]+)"', repl, html)
+
+
+def build_export_html(html: str, title: str, theme: str = "light", code_theme: str = "github", doc_dir: str = "", for_print: bool = False) -> str:
+    content_theme = _read_css(f"themes/typora-{theme}.css")
+    hljs = _read_css(f"vendor/vditor/dist/js/highlight.js/styles/{code_theme}.min.css")
+    katex = _katex_css_inline()
+    body = _fix_export_images(html or "", doc_dir)
+    extra = """
+html, body { margin: 0; padding: 0; background: #ffffff; }
+.typora-export { display: block; }
+.typora-export-content { max-width: 860px; margin: 0 auto; padding: 48px 44px 96px; }
+.typora-export-content.vditor-reset { max-width: 860px; }
+@media print {
+  html, body { background: #ffffff !important; }
+  .typora-export-content { max-width: none !important; padding: 0 !important; }
+  .typora-export-content.vditor-reset { max-width: none !important; }
+}
+@page { size: A4; margin: 18mm 16mm 20mm 16mm; }
+"""
+    safe_title = (title or "Untitled").replace("<", "&lt;").replace(">", "&gt;")
+    return (
+        "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+        f"<title>{safe_title}</title>\n"
+        f"<style>{extra}</style>\n"
+        f"<style>{content_theme}</style>\n"
+        f"<style>{hljs}</style>\n"
+        f"<style>{katex}</style>\n"
+        "</head>\n<body class=\"typora-export\">\n"
+        f"<article class=\"vditor-reset typora-export-content\">\n{body}\n</article>\n"
+        "</body>\n</html>\n"
+    )
+
+
+def export_html(path: str, html: str, title: str, theme: str, code_theme: str, doc_dir: str) -> dict:
+    doc = build_export_html(html, title, theme, code_theme, doc_dir)
+    p = Path(_norm(path))
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(doc, encoding="utf-8")
+    return {"path": str(p)}
+
+
+def find_browser() -> str:
+    env = os.environ
+    candidates = [
+        os.path.join(env.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"), r"Microsoft\Edge\Application\msedge.exe"),
+        os.path.join(env.get("PROGRAMFILES", r"C:\Program Files"), r"Microsoft\Edge\Application\msedge.exe"),
+        os.path.join(env.get("LOCALAPPDATA", ""), r"Microsoft\Edge\Application\msedge.exe"),
+        os.path.join(env.get("PROGRAMFILES", r"C:\Program Files"), r"Google\Chrome\Application\chrome.exe"),
+        os.path.join(env.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"), r"Google\Chrome\Application\chrome.exe"),
+        os.path.join(env.get("LOCALAPPDATA", ""), r"Google\Chrome\Application\chrome.exe"),
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c):
+            return c
+    return ""
+
+
+def export_pdf(path: str, html: str, title: str, theme: str, code_theme: str, doc_dir: str) -> dict:
+    browser = find_browser()
+    if not browser:
+        raise RuntimeError("未找到 Microsoft Edge 或 Chrome，无法导出 PDF")
+    doc = build_export_html(html, title, theme, code_theme, doc_dir, for_print=True)
+    tmp_html = Path(tempfile.gettempdir()) / f"typoralite-export-{os.getpid()}-{int(time.time() * 1000)}.html"
+    tmp_html.write_text(doc, encoding="utf-8")
+    out = Path(_norm(path))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    url = "file:///" + quote(str(tmp_html).replace("\\", "/"))
+    args = [
+        browser,
+        "--headless=new",
+        "--disable-gpu",
+        "--no-pdf-header-footer",
+        "--run-all-compositor-stages-before-draw",
+        "--virtual-time-budget=4000",
+        f"--print-to-pdf={str(out)}",
+        url,
+    ]
+    flags = 0
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(args, capture_output=True, timeout=90, creationflags=flags)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("导出 PDF 超时")
+    finally:
+        try:
+            tmp_html.unlink(missing_ok=True)
+        except Exception:
+            pass
+    if not out.exists() or out.stat().st_size == 0:
+        err = (proc.stderr or b"").decode("utf-8", errors="replace")[-400:]
+        raise RuntimeError("PDF 生成失败：" + err)
+    return {"path": str(out), "size": out.stat().st_size}
+
+
+def guess_mime(path: str) -> str:
+    ext = Path(path).suffix.lower()
+    if ext in (".js", ".mjs"):
+        return "text/javascript; charset=utf-8"
+    if ext == ".css":
+        return "text/css; charset=utf-8"
+    if ext == ".html":
+        return "text/html; charset=utf-8"
+    if ext == ".json":
+        return "application/json; charset=utf-8"
+    if ext == ".svg":
+        return "image/svg+xml"
+    if ext == ".woff2":
+        return "font/woff2"
+    if ext == ".woff":
+        return "font/woff"
+    if ext == ".ttf":
+        return "font/ttf"
+    if ext == ".wasm":
+        return "application/wasm"
+    if ext == ".md":
+        return "text/plain; charset=utf-8"
+    mt, _ = mimetypes.guess_type(path)
+    return mt or "application/octet-stream"

@@ -1,0 +1,375 @@
+/* TyporaLite 内容主题 —— 深色（GitHub Dark 风格排版） */
+.vditor-reset {
+  --tl-text: #d6dde6;
+  --tl-heading: #eef2f7;
+  --tl-soft: #9aa4b2;
+  --tl-muted: #7d8590;
+  --tl-border: #30363d;
+  --tl-border-soft: #262c33;
+  --tl-bg-soft: #161b22;
+  --tl-bg-code: #161b22;
+  --tl-code-text: #d6dde6;
+  --tl-inline-code-bg: rgba(110, 118, 129, 0.38);
+  --tl-link: #58a6ff;
+  --tl-quote: #9aa4b2;
+  --tl-quote-bar: #3d444d;
+  --tl-mark-bg: rgba(187, 128, 9, 0.42);
+  --tl-mark-text: #f0d58c;
+  --tl-th-bg: #161b22;
+  --tl-tr-alt: #1a2028;
+  --tl-hr: #30363d;
+  --tl-selection: rgba(91, 140, 255, 0.32);
+  --tl-kbd-bg: #161b22;
+  --tl-callout-bg: #161b22;
+  --tl-callout-border: #30363d;
+
+  color: var(--tl-text);
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+  font-size: var(--editor-font-size, 16px);
+  line-height: var(--editor-line-height, 1.72);
+  background: transparent;
+  word-wrap: break-word;
+  -webkit-font-smoothing: antialiased;
+  text-align: left;
+}
+
+.vditor-reset ::selection { background: var(--tl-selection); }
+
+.vditor-reset p { margin: 0 0 1em; }
+.vditor-reset > :first-child { margin-top: 0; }
+.vditor-reset > :last-child { margin-bottom: 0; }
+
+.vditor-reset h1,
+.vditor-reset h2,
+.vditor-reset h3,
+.vditor-reset h4,
+.vditor-reset h5,
+.vditor-reset h6 {
+  margin: 1.5em 0 0.65em;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--tl-heading);
+  letter-spacing: -0.01em;
+}
+.vditor-reset h1 { font-size: 2em; padding-bottom: 0.3em; border-bottom: 1px solid var(--tl-border-soft); }
+.vditor-reset h2 { font-size: 1.5em; padding-bottom: 0.3em; border-bottom: 1px solid var(--tl-border-soft); }
+.vditor-reset h3 { font-size: 1.25em; }
+.vditor-reset h4 { font-size: 1em; }
+.vditor-reset h5 { font-size: 0.875em; }
+.vditor-reset h6 { font-size: 0.85em; color: var(--tl-muted); }
+
+.vditor-reset a { color: var(--tl-link); text-decoration: none; }
+.vditor-reset a:hover { text-decoration: underline; }
+
+.vditor-reset blockquote {
+  margin: 1em 0;
+  padding: 0.15em 1em;
+  color: var(--tl-quote);
+  border-left: 0.25em solid var(--tl-quote-bar);
+}
+.vditor-reset blockquote > :first-child { margin-top: 0; }
+.vditor-reset blockquote > :last-child { margin-bottom: 0; }
+.vditor-reset blockquote blockquote { margin: 0.6em 0; }
+
+.vditor-reset ul,
+.vditor-reset ol {
+  margin: 0 0 1em;
+  padding-left: 1.75em;
+}
+.vditor-reset ul { list-style-type: disc; }
+.vditor-reset ul ul { list-style-type: circle; }
+.vditor-reset ul ul ul { list-style-type: square; }
+.vditor-reset li { margin: 0.28em 0; }
+.vditor-reset li > p { margin: 0.35em 0; }
+.vditor-reset li > ul,
+.vditor-reset li > ol { margin: 0.25em 0; }
+.vditor-reset li::marker { color: var(--tl-soft); }
+
+.vditor-reset .vditor-task,
+.vditor-reset li:has(> input[type="checkbox"]) { list-style: none; }
+.vditor-reset input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 15px;
+  height: 15px;
+  margin: 0 6px 0 -1.4em;
+  vertical-align: -2px;
+  border: 1.5px solid var(--tl-border);
+  border-radius: 4px;
+  background: transparent;
+  position: relative;
+  cursor: default;
+}
+.vditor-reset input[type="checkbox"]:checked {
+  background: var(--tl-link);
+  border-color: var(--tl-link);
+}
+.vditor-reset input[type="checkbox"]:checked::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 1px;
+  width: 4px;
+  height: 8px;
+  border: solid #0d1117;
+  border-width: 0 2px 2px 0;
+  transform: rotate(43deg);
+}
+
+.vditor-reset code,
+.vditor-reset tt {
+  padding: 0.18em 0.4em;
+  margin: 0 0.12em;
+  font-size: 0.875em;
+  font-family: "Cascadia Code", "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  background: var(--tl-inline-code-bg);
+  color: var(--tl-code-text);
+  border-radius: 5px;
+  white-space: break-spaces;
+}
+
+.vditor-reset pre:not(.vditor-ir__preview) {
+  margin: 1em 0;
+  padding: 16px 18px;
+  overflow: auto;
+  font-size: 0.875em;
+  line-height: 1.58;
+  background: var(--tl-bg-code);
+  border-radius: 8px;
+  border: 1px solid var(--tl-border-soft);
+  word-wrap: normal;
+}
+.vditor-reset pre:not(.vditor-ir__preview) code {
+  display: inline;
+  padding: 0;
+  margin: 0;
+  font-size: 100%;
+  background: transparent;
+  border-radius: 0;
+  white-space: pre;
+  word-break: normal;
+  color: inherit;
+}
+.vditor-reset pre:not(.vditor-ir__preview) code::before,
+.vditor-reset pre:not(.vditor-ir__preview) code::after { content: none; }
+
+.vditor-reset table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  margin: 1em 0;
+  overflow-x: auto;
+  border-collapse: collapse;
+  border-spacing: 0;
+  font-size: 0.95em;
+}
+.vditor-reset table th,
+.vditor-reset table td {
+  padding: 7px 14px;
+  border: 1px solid var(--tl-border);
+  text-align: left;
+  vertical-align: top;
+}
+.vditor-reset table th {
+  font-weight: 600;
+  background: var(--tl-th-bg);
+  color: var(--tl-heading);
+}
+.vditor-reset table tr:nth-child(2n) td { background: var(--tl-tr-alt); }
+.vditor-reset table img { max-width: 100%; }
+
+.vditor-reset hr {
+  height: 2px;
+  padding: 0;
+  margin: 28px 0;
+  background: var(--tl-hr);
+  border: 0;
+  border-radius: 1px;
+}
+
+.vditor-reset img {
+  max-width: 100%;
+  border-radius: 6px;
+  vertical-align: middle;
+}
+.vditor-reset img.emoji { border-radius: 0; }
+
+.vditor-reset mark {
+  padding: 0.1em 0.2em;
+  background: var(--tl-mark-bg);
+  color: var(--tl-mark-text);
+  border-radius: 3px;
+}
+.vditor-reset sup { font-size: 0.78em; }
+.vditor-reset sub { font-size: 0.78em; }
+.vditor-reset kbd {
+  display: inline-block;
+  padding: 0.15em 0.45em;
+  font-size: 0.8em;
+  font-family: "Cascadia Code", Consolas, monospace;
+  line-height: 1.3;
+  color: var(--tl-text);
+  background: var(--tl-kbd-bg);
+  border: 1px solid var(--tl-border);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+}
+
+.vditor-reset .katex { font-size: 1.08em; }
+.vditor-reset .katex-display { margin: 1em 0; overflow-x: auto; overflow-y: hidden; padding: 4px 0; }
+
+.vditor-reset .footnotes { font-size: 0.88em; color: var(--tl-soft); }
+.vditor-reset .footnotes hr { margin: 20px 0 12px; }
+.vditor-reset sup a { text-decoration: none; }
+
+.vditor-reset blockquote[data-callout] {
+  background: var(--tl-callout-bg);
+  border-left-color: var(--tl-callout-border);
+  border-radius: 0 6px 6px 0;
+  padding: 0.6em 1em;
+}
+
+.vditor-reset .vditor-mermaid { text-align: center; margin: 1em 0; }
+.vditor-reset .vditor-ir__marker { color: var(--tl-muted); font-weight: 400; }
+
+.vditor-reset.vditor-sv {
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, "Courier New", monospace;
+  font-size: 14px;
+  line-height: 1.7;
+  color: var(--tl-text);
+}
+
+/* 隐藏 Vditor IR 模式的块类型标签（H1/H2…），保持 Typora 般的干净排版 */
+.vditor-ir .vditor-reset > h1:before,
+.vditor-ir .vditor-reset > h2:before,
+.vditor-ir .vditor-reset > h3:before,
+.vditor-ir .vditor-reset > h4:before,
+.vditor-ir .vditor-reset > h5:before,
+.vditor-ir .vditor-reset > h6:before,
+.vditor-ir div[data-type="link-ref-defs-block"]:before,
+.vditor-ir div[data-type="footnotes-block"]:before,
+.vditor-ir .vditor-toc:before {
+  content: none !important;
+  display: none !important;
+}
+
+/* IR 模式：代码块 / 公式块预览（pre.vditor-ir__preview） */
+.vditor-reset pre.vditor-ir__preview:has(> code) {
+  margin: 1em 0;
+  padding: 16px 18px;
+  overflow: auto;
+  font-size: 0.875em;
+  line-height: 1.58;
+  background: var(--tl-bg-code);
+  border-radius: 8px;
+  border: 1px solid var(--tl-border-soft);
+}
+.vditor-reset pre.vditor-ir__preview:has(> code) > code {
+  display: block;
+  padding: 0;
+  margin: 0;
+  font-size: 100%;
+  line-height: inherit;
+  background: transparent;
+  border-radius: 0;
+  white-space: pre;
+  word-break: normal;
+  font-family: "Cascadia Code", "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+}
+.vditor-reset pre.vditor-ir__preview:not(:has(> code)) {
+  margin: 0.7em 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  overflow-x: auto;
+  font-size: inherit;
+  line-height: inherit;
+}
+.vditor-reset pre.vditor-ir__preview:not(:has(> code)) .katex-display { margin: 0.4em 0; }
+
+/* 表格行背景统一由主题控制（覆盖 Vditor 默认的浅色 tr 背景） */
+.vditor-reset table tr,
+.vditor-reset table tbody tr:nth-child(2n) { background-color: transparent; }
+.vditor-reset table tr { border-top: 1px solid var(--tl-border); }
+.vditor-reset table thead tr { border-top: 0; }
+
+/* IR 模式：代码块 / 公式块展开编辑时，隐藏渲染预览，源码区呈现代码块样式 */
+.vditor-ir__node--expand[data-type="code-block"] > pre.vditor-ir__preview,
+.vditor-ir__node--expand[data-type="math-block"] > pre.vditor-ir__preview {
+  display: none !important;
+}
+.vditor-ir__node--expand[data-type="code-block"]::before,
+.vditor-ir__node--expand[data-type="code-block"]::after {
+  content: none !important;
+  display: none !important;
+}
+.vditor-ir__node--expand[data-type="code-block"] > .vditor-ir__marker--info {
+  display: inline-block !important;
+  margin: 0.55em 0 0.1em;
+  padding: 0 2px;
+  font-size: 0.8em;
+  line-height: 1.4;
+  color: var(--tl-muted) !important;
+  font-family: "Cascadia Code", "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+}
+.vditor-ir__node--expand[data-type="code-block"] > pre.vditor-ir__marker--pre {
+  display: block !important;
+  box-sizing: border-box;
+  width: 100%;
+  margin: 0.15em 0 0.7em !important;
+  padding: 14px 18px !important;
+  background: var(--tl-bg-code) !important;
+  border: 1px solid var(--tl-border-soft) !important;
+  border-radius: 8px !important;
+  font-size: 0.875em !important;
+  line-height: 1.58 !important;
+  white-space: pre !important;
+  overflow-x: auto !important;
+}
+.vditor-ir__node--expand[data-type="code-block"] > pre.vditor-ir__marker--pre > code {
+  display: block;
+  padding: 0;
+  margin: 0;
+  min-height: 1.3em;
+  background: transparent !important;
+  border: 0;
+  border-radius: 0;
+  font-size: 100%;
+  line-height: inherit;
+  font-family: "Cascadia Code", "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  white-space: pre;
+  color: var(--tl-text);
+  word-break: normal;
+}
+.vditor-ir__node--expand[data-type="math-block"] > pre.vditor-ir__marker--pre {
+  display: block !important;
+  box-sizing: border-box;
+  width: 100%;
+  margin: 0.3em 0 0.7em !important;
+  padding: 14px 18px !important;
+  background: var(--tl-bg-code) !important;
+  border: 1px solid var(--tl-border-soft) !important;
+  border-radius: 8px !important;
+  font-size: 0.9em !important;
+  line-height: 1.6 !important;
+  white-space: pre-wrap !important;
+  font-family: "Cascadia Code", "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+}
+.vditor-ir__node--expand[data-type="math-block"] > pre.vditor-ir__marker--pre > code {
+  display: block;
+  padding: 0;
+  margin: 0;
+  background: transparent !important;
+  font-size: 100%;
+  color: var(--tl-text);
+  white-space: pre-wrap;
+}
+
+/* 代码块语言为空时的占位提示 */
+.vditor-ir__node--expand[data-type="code-block"] > .vditor-ir__marker--info.code-lang-empty::after {
+  content: '语言（如 python）';
+  color: var(--tl-muted);
+  opacity: 0.62;
+  font-size: 0.94em;
+  pointer-events: none;
+}
