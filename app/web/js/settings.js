@@ -131,17 +131,19 @@ export function openSettingsDialog(ctx) {
   const secFiles = addSection('文件');
   const folderInput = el('input', 'field-input');
   folderInput.type = 'text';
-  folderInput.value = s.imageFolder || 'assets';
-  folderInput.style.width = '150px';
+  folderInput.value = s.imageFolder || '';
+  folderInput.placeholder = (ctx.docName || '文档名').replace(/(.+)\.[^.]+$/, '$1') + '.assets';
+  folderInput.title = folderInput.placeholder;
+  folderInput.style.width = '220px';
   folderInput.style.height = '30px';
   folderInput.spellcheck = false;
   folderInput.onchange = () => {
-    const v = folderInput.value.trim() || 'assets';
+    const v = folderInput.value.trim();
     folderInput.value = v;
     ctx.onChange({ imageFolder: v });
   };
   secFiles.append(
-    makeRow('图片保存文件夹', '插入图片时保存在文档同目录下的该文件夹', folderInput),
+    makeRow('图片保存文件夹', '留空时，图片自动保存到文档同目录下的「文档名.assets」文件夹', folderInput),
     makeRow(
       '侧边栏',
       '显示左侧文件树 / 大纲面板',

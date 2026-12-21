@@ -171,13 +171,13 @@ def make_handler(ctx: AppContext):
                 return self._error(500, str(e))
 
         def _api_upload(self, query: dict):
-            doc_dir = (query.get("dir") or [""])[0] or ctx.get_doc_dir()
+            doc_path = (query.get("path") or [""])[0]
             name = (query.get("name") or ["image.png"])[0]
-            folder = (query.get("folder") or [ctx.settings.get().get("imageFolder", "assets")])[0]
+            folder = (query.get("folder") or [""])[0]
             data = self._read_body(limit=64 * 1024 * 1024)
             if not data:
                 return self._error(400, "空文件")
-            info = core.save_upload(doc_dir, name, data, folder)
+            info = core.save_upload(doc_path, name, data, folder)
             return self._json(200, {"ok": True, **info})
 
         def _api_post(self, path: str, data: dict) -> None:

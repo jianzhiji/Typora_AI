@@ -589,6 +589,38 @@ input, select, textarea { font-family: inherit; }
 #editor-host .vditor-sv { font-family: var(--font-mono) !important; font-size: calc(var(--editor-font-size) - 1px) !important; }
 #editor-host .vditor-preview { background: transparent !important; }
 
+/* 切换代码预览和编辑时保留同一滚动容器、语言栏和代码区尺寸。 */
+#editor-host .vditor-ir [data-type="code-block"] {
+  position: relative;
+  padding: 2em 0 0.7em;
+  max-height: calc(100vh - 8rem);
+  overflow: auto;
+}
+#editor-host .vditor-ir [data-type="code-block"]::before,
+#editor-host .vditor-ir [data-type="code-block"]::after {
+  content: none;
+}
+#editor-host .vditor-ir [data-type="code-block"] > .vditor-ir__marker {
+  transition: none;
+}
+#editor-host .vditor-ir [data-type="code-block"] > .vditor-ir__marker--info {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+#editor-host .vditor-ir [data-type="code-block"]:not(.vditor-ir__node--expand) > .vditor-ir__marker--pre {
+  display: none;
+}
+#editor-host .vditor-ir [data-type="code-block"] > pre:has(> code) {
+  margin: 0 !important;
+  padding: 14px 18px !important;
+  min-height: 0;
+}
+#editor-host .vditor-ir [data-type="code-block"] > pre > code {
+  max-height: none !important;
+  min-height: 1lh;
+}
+
 /* Vditor 内部提示与面板配色适配 */
 .vditor-panel {
   background: var(--bg-pop) !important;
@@ -918,7 +950,14 @@ input[type="range"].range::-webkit-slider-thumb {
   box-shadow: var(--shadow-pop);
   display: none;
 }
-#ctxmenu-root.open { display: block; }
+#ctxmenu-root.open {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 16px);
+}
+#ctxmenu-root > .menu-sep { flex: none; }
+#ctxmenu-root.open-left > .menu-item > .menu-sub { left: auto; right: 100%; }
+#ctxmenu-root.open-left > .menu-item > .mi-arrow { transform: rotate(180deg); }
 #ctxmenu-root .menu-item { height: 28px; }
 
 /* 关于对话框 */

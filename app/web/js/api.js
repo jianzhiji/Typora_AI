@@ -32,9 +32,9 @@ export async function apiPost(path, body = {}) {
   return parse(res);
 }
 
-export async function apiUpload(dir, file, folder) {
+export async function apiUpload(docPath, file, folder) {
   const url = new URL('/api/upload', location.origin);
-  url.searchParams.set('dir', dir || '');
+  url.searchParams.set('path', docPath);
   url.searchParams.set('name', file.name || 'image.png');
   if (folder) url.searchParams.set('folder', folder);
   const res = await fetch(url, {

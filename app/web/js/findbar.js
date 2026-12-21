@@ -22,7 +22,10 @@ export class FindBar {
     document.getElementById('replace-one').addEventListener('click', () => this.replaceOne());
     document.getElementById('replace-all').addEventListener('click', () => this.replaceAll());
 
-    this.input.addEventListener('input', () => this.updateCount());
+    this.input.addEventListener('input', () => {
+      clearTimeout(this.countTimer);
+      this.countTimer = setTimeout(() => this.updateCount(), 120);
+    });
     this.input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
@@ -61,6 +64,7 @@ export class FindBar {
   }
 
   close() {
+    clearTimeout(this.countTimer);
     this.isOpen = false;
     this.el.classList.add('hidden');
     this.vditor.focus();
@@ -80,6 +84,7 @@ export class FindBar {
   }
 
   updateCount() {
+    clearTimeout(this.countTimer);
     const q = this.input.value;
     if (!q) {
       this.count.textContent = '';
@@ -87,7 +92,8 @@ export class FindBar {
       return 0;
     }
     const md = this.getValue() || '';
-    const total = md.split(q).length - 1;
+    let total = 0;
+    for (let pos = md.indexOf(q); pos >= 0; pos = md.indexOf(q, pos + q.length)) total++;
     this.count.textContent = total ? `${total} 个匹配` : '无匹配';
     this.count.classList.toggle('none', total === 0);
     return total;

@@ -47,15 +47,16 @@ export class FileTree {
     if (this.root) {
       this.expanded.add(this.root);
       this.loadDir(this.root);
-    }
-    this.render();
+    } else this.render();
   }
 
   setActive(path) {
+    if (this.activePath === (path || '')) return;
+    this.el.querySelectorAll('.tree-row.active').forEach((row) => row.classList.remove('active'));
     this.activePath = path || '';
-    this.el.querySelectorAll('.tree-row').forEach((row) => {
-      row.classList.toggle('active', row.dataset.path === this.activePath);
-    });
+    if (!this.activePath) return;
+    const selector = `.tree-row[data-path="${CSS.escape(this.activePath)}"]`;
+    this.el.querySelectorAll(selector).forEach((row) => row.classList.add('active'));
   }
 
   refresh() {
@@ -80,15 +81,21 @@ export class FileTree {
     const rest = String(filePath).replace(/\\/g, '/').slice(rootN.length + 1);
     const parts = rest.split('/');
     let cur = this.root;
+    let needsRender = false;
+    this.setActive(filePath);
     const sep = this.root.includes('\\') ? '\\' : '/';
     for (let i = 0; i < parts.length - 1; i++) {
       cur = cur.replace(/[\\/]+$/, '') + sep + parts[i];
-      this.expanded.add(cur);
-      if (!this.cache.has(cur)) await this.loadDir(cur);
+      if (!this.expanded.has(cur)) {
+        this.expanded.add(cur);
+        needsRender = true;
+      }
+      if (!this.cache.has(cur)) {
+        await this.loadDir(cur);
+        needsRender = false;
+      }
     }
-    this.activePath = filePath;
-    this.render();
-    this.setActive(filePath);
+    if (needsRender) this.render();
   }
 
   async loadDir(path) {
@@ -266,7 +273,10 @@ export class FileTree {
           if (this.expanded.has(node.path)) this.expanded.delete(node.path);
           else {
             this.expanded.add(node.path);
-            this.loadDir(node.path);
+            if (!this.cache.has(node.path) && !this.loading.has(node.path)) {
+              this.loadDir(node.path);
+              return;
+            }
           }
           this.render();
         } else {
@@ -391,17 +401,21 @@ export class OutlineView {
   }
 
   setItems(items) {
-    this.items = items || [];
+    // 即使标题文字不变，编辑器也可能已替换节点或移动源码行。
+    const same = this.items.length === items.length && items.every((it, i) =>
+      it.level === this.items[i].level && it.text === this.items[i].text);
+    this.items = items;
+    if (same && this.el.firstElementChild) return;
     this.activeIndex = -1;
     this.render();
   }
 
   setActive(index) {
     if (index === this.activeIndex) return;
+    const rows = this.el.firstElementChild.children;
+    rows[this.activeIndex]?.classList.remove('active');
+    rows[index]?.classList.add('active');
     this.activeIndex = index;
-    this.el.querySelectorAll('.outline-item').forEach((el, i) => {
-      el.classList.toggle('active', i === index);
-    });
   }
 
   render() {
@@ -419,7 +433,7 @@ export class OutlineView {
       btn.title = it.text;
       btn.addEventListener('click', () => {
         this.setActive(i);
-        this.onSelect && this.onSelect(it, i);
+        this.onSelect && this.onSelect(this.items[i], i);
       });
       wrap.appendChild(btn);
     });

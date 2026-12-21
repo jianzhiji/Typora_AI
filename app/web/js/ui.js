@@ -300,8 +300,13 @@ export function showContextMenu(x, y, items) {
   const py = Math.min(y, window.innerHeight - rect.height - 8);
   root.style.left = Math.max(4, px) + 'px';
   root.style.top = Math.max(4, py) + 'px';
+  root.classList.toggle('open-left', px + rect.width + 240 > window.innerWidth && px > 240);
   ctxOpen = true;
-  root.onmousedown = (e) => e.stopPropagation();
+  root.onmousedown = (e) => {
+    // 菜单只处理点击，鼠标按下时保留编辑器的焦点和选区。
+    e.preventDefault();
+    e.stopPropagation();
+  };
 }
 
 export function hideContextMenu() {

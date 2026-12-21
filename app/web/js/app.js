@@ -40,7 +40,7 @@ let fileTree = null;
 let outlineView = null;
 let outlineTimer = null;
 let saveTimer = null;
-let lastOutlineKey = '';
+let statsTimer = null;
 let lastTitle = '';
 let lastThemeKey = '';
 let lastWidth = 0;
@@ -56,22 +56,14 @@ function syncDirtyFlag() {
 }
 
 // 渲染层：把 Windows 绝对路径 / file:// 图片改写为 /fs/ 路由地址（仅影响显示，不改源 Markdown）
-function fixImageSources() {
-  if (!vditor) return;
-  const ir = vditor.vditor && vditor.vditor.ir && vditor.vditor.ir.element;
-  if (!ir) return;
-  ir.querySelectorAll('img[src]').forEach((img) => {
-    const src = img.getAttribute('src') || '';
-    let raw = '';
-    if (/^[A-Za-z]:[\\/]/.test(src)) raw = src;
-    else if (/^file:\/\/\//i.test(src)) raw = src.replace(/^file:\/\/\//i, '');
-    if (!raw) return;
-    const fixed = '/fs/' + raw.replace(/\\/g, '/');
-    if (src !== fixed) {
-      img.dataset.rawSrc = raw;
-      img.setAttribute('src', fixed);
-    }
-  });
+function fixImageSource(img) {
+  const src = img.getAttribute('src') || '';
+  let raw = '';
+  if (/^[A-Za-z]:[\\/]/.test(src)) raw = src;
+  else if (/^file:\/\/\//i.test(src)) raw = src.replace(/^file:\/\/\//i, '');
+  if (!raw) return;
+  img.dataset.rawSrc = raw;
+  img.setAttribute('src', '/fs/' + raw.replace(/\\/g, '/'));
 }
 
 // 序列化层：把内部改写过的 /fs/C:/... 还原为原始 Windows 路径 C:\...
@@ -121,6 +113,7 @@ function makeTab(partial = {}) {
     content: partial.content || '',
     saved: partial.saved !== undefined ? partial.saved : partial.content || '',
     dirty: false,
+    editVersion: 0,
   };
 }
 function activeTab() {
@@ -182,7 +175,6 @@ function loadTabToEditor(tab) {
     state.suppressInput = false;
   }
   state.sourceMode = false;
-  fixImageSources();
 }
 
 function activateTab(id) {
@@ -193,8 +185,7 @@ function activateTab(id) {
   state.activeId = id;
   loadTabToEditor(tab);
   renderTabs();
-  updateStatus(tab.content);
-  lastOutlineKey = '';
+  updateStatus();
   updateOutline();
   fileTree.setActive(tab.path);
   updateDocDir();
@@ -202,15 +193,12 @@ function activateTab(id) {
 }
 
 function newTab(activate = true) {
-  syncCurrentTab();
   const tab = makeTab({});
   state.tabs.push(tab);
   if (activate) {
-    state.activeId = null;
     activateTab(tab.id);
     if (vditor) vditor.focus();
-  }
-  renderTabs();
+  } else renderTabs();
   return tab;
 }
 
@@ -250,9 +238,9 @@ async function closeTab(id) {
     const next = state.tabs[Math.min(idx, state.tabs.length - 1)];
     if (next) activateTab(next.id);
     else newTab(true);
+    return;
   }
   renderTabs();
-  updateStatus();
 }
 
 function switchTabByOffset(delta) {
@@ -286,17 +274,14 @@ async function openFile(path, { activate = true } = {}) {
     const tab = makeTab({ path: data.path, name: data.name, content: data.content, saved: data.content });
     state.tabs.push(tab);
     apiPost('/api/recent/add', { path: data.path })
-      .then(() => apiGet('/api/recent'))
       .then((r) => {
         state.settings.recentFiles = r.recent || [];
       })
       .catch(() => {});
     if (activate) {
-      state.activeId = null;
       activateTab(tab.id);
       if (vditor) vditor.focus();
-    }
-    renderTabs();
+    } else renderTabs();
     if (state.workspace && isUnder(state.workspace, data.path)) {
       fileTree.expandTo(data.path);
     }
@@ -335,12 +320,12 @@ async function saveTab(tab, opts = {}) {
     }
   }
   const content = tab.content;
+  const version = tab.editVersion;
   setSaveIndicator('saving');
   try {
     await apiPost('/api/write', { path: tab.path, content });
     tab.saved = content;
-    tab.dirty = tab.content !== tab.saved;
-    renderTabs();
+    setTabDirty(tab, version !== tab.editVersion || tab.content !== tab.saved);
     updateStatus();
     if (!opts.silent) toast('已保存');
     return true;
@@ -354,6 +339,7 @@ async function saveTab(tab, opts = {}) {
 async function saveTabAs(tab) {
   if (!tab) return false;
   const content = tab.id === state.activeId && vditor ? getEditorMarkdown() : tab.content;
+  const version = tab.editVersion;
   const dir = tab.path ? parentOf(tab.path) : state.workspace || '';
   const path = await bridge.call('choose_save_file', tab.name || '未命名.md', dir);
   if (!path) return false;
@@ -365,17 +351,16 @@ async function saveTabAs(tab) {
   }
   tab.path = path;
   tab.name = basename(path);
-  tab.content = content;
+  if (version === tab.editVersion) tab.content = content;
   tab.saved = content;
-  tab.dirty = false;
+  tab.dirty = version !== tab.editVersion;
   apiPost('/api/recent/add', { path })
-    .then(() => apiGet('/api/recent'))
     .then((r) => {
       state.settings.recentFiles = r.recent || [];
     })
     .catch(() => {});
   renderTabs();
-  updateStatus(content);
+  updateStatus();
   fileTree.setActive(path);
   if (state.workspace && isUnder(state.workspace, path)) fileTree.refresh();
   updateDocDir();
@@ -393,35 +378,54 @@ function setSaveIndicator(mode) {
 }
 
 /* ------------------------------ 输入处理 ------------------------------ */
+function setTabDirty(tab, dirty) {
+  if (tab.dirty === dirty) return;
+  tab.dirty = dirty;
+  const el = $('#tabs').children[state.tabs.indexOf(tab)];
+  if (el) el.classList.toggle('dirty', dirty);
+  if (tab === activeTab()) {
+    updateSaveStatus(tab);
+    updateTitle();
+  }
+  syncDirtyFlag();
+}
+
+function markPendingInput() {
+  // Vditor 的 Markdown 回调有延迟。快速切换标签或保存时，先记录原生输入。
+  const tab = activeTab();
+  if (!tab || state.suppressInput || !state.ready) return;
+  tab.editVersion++;
+  setTabDirty(tab, true);
+}
+
 function handleInput(value) {
   if (state.suppressInput || !state.ready) return;
   const tab = activeTab();
   if (!tab) return;
-  tab.content = value;
-  const dirty = tab.content !== tab.saved;
-  if (dirty !== tab.dirty) {
-    tab.dirty = dirty;
-    renderTabs();
-  }
-  updateStatus(value);
+  tab.content = restoreImagePaths(value);
+  setTabDirty(tab, tab.content !== tab.saved);
+  // 连续输入只统计最后一版，标签和未保存标志仍然立刻更新。
+  clearTimeout(statsTimer);
+  statsTimer = setTimeout(() => updateStats(tab.content), 180);
   scheduleOutline();
   scheduleAutoSave();
-  markCodeLanguageHints();
+}
+
+function outlineVisible() {
+  return state.settings.sidebarVisible && state.settings.sidebarTab === 'outline';
 }
 
 function scheduleOutline() {
+  if (!outlineVisible()) return;
   clearTimeout(outlineTimer);
-  outlineTimer = setTimeout(() => updateOutline(), 260);
+  outlineTimer = setTimeout(updateOutline, 260);
 }
 
 function updateOutline() {
-  if (!vditor || !state.ready || !outlineView) return;
-  markCodeLanguageHints();
-  const list = Editor.extractOutline(vditor);
-  const key = list.map((i) => i.level + ':' + i.text).join('\n');
-  if (key === lastOutlineKey) return;
-  lastOutlineKey = key;
-  outlineView.setItems(list);
+  clearTimeout(outlineTimer);
+  if (!vditor || !state.ready || !outlineView || !outlineVisible()) return;
+  outlineView.setItems(Editor.extractOutline(vditor));
+  syncOutlineActive();
 }
 
 function scheduleAutoSave() {
@@ -436,34 +440,42 @@ function scheduleAutoSave() {
 }
 
 function syncOutlineActive() {
-  if (!vditor || !outlineView || state.settings.sidebarTab !== 'outline') return;
+  if (!vditor || !outlineView || !outlineVisible()) return;
   const items = outlineView.items;
-  if (!items.length) return;
+  if (!items.length || !items[0].el) return;
   const content = $('.vditor-content');
   if (!content) return;
   const top = content.getBoundingClientRect().top + 96;
-  let active = 0;
-  items.forEach((it, i) => {
-    if (it.el && it.el.isConnected) {
-      if (it.el.getBoundingClientRect().top <= top) active = i;
-    }
-  });
-  outlineView.setActive(active);
+  // 标题按文档顺序排列，二分定位视口上沿前的最后一个标题。
+  let lo = 0, hi = items.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const el = items[mid].el;
+    if (!el.isConnected) return; // 编辑后等待大纲刷新
+    if (el.getBoundingClientRect().top <= top) lo = mid + 1;
+    else hi = mid;
+  }
+  outlineView.setActive(Math.max(0, lo - 1));
 }
 
 /* ------------------------------ 上传 / 链接 ------------------------------ */
 async function handleUpload(files) {
   const tab = activeTab();
   if (!tab || !tab.path) {
-    toast('请先保存文档（Ctrl+S），图片会存放到文档同目录的 assets 文件夹');
+    toast('请先保存文档（Ctrl+S），再插入图片');
     return '请先保存文档，再插入图片';
   }
-  const dir = parentOf(tab.path);
   for (const file of files) {
     try {
-      const res = await apiUpload(dir, file, state.settings.imageFolder || 'assets');
+      const res = await apiUpload(tab.path, file, state.settings.imageFolder);
       const alt = (file.name || 'image').replace(/\.[^.]+$/, '');
-      vditor.insertValue(`![${alt}](${res.path})`);
+      // 保留可读的中文路径，同时转义 Markdown 和 URL 中有特殊含义的字符。
+      const src = res.path.replace(/[%\s#&]/gu, encodeURIComponent).replace(/\(/g, '%28').replace(/\)/g, '%29');
+      if (activeTab() !== tab) {
+        toast('已切换文档，图片已保存但未插入：' + res.path);
+        return null;
+      }
+      vditor.insertValue(`![${alt}](${src})`);
     } catch (e) {
       toast('图片保存失败：' + e.message);
     }
@@ -501,7 +513,7 @@ function handleLinkClick(el) {
 }
 
 /* ------------------------------ 状态栏 / 标题 ------------------------------ */
-function updateStatus(mdOverride) {
+function updateStatus() {
   const tab = activeTab();
   const pathEl = $('#status-path');
   if (tab) {
@@ -510,6 +522,15 @@ function updateStatus(mdOverride) {
   } else {
     pathEl.textContent = '';
   }
+  updateSaveStatus(tab);
+  clearTimeout(statsTimer);
+  updateStats(tab ? tab.content : '');
+  const mode = vditor ? Editor.currentMode(vditor) : 'ir';
+  $('#status-mode').textContent = mode === 'sv' ? '源码模式' : '即时渲染';
+  updateTitle();
+}
+
+function updateSaveStatus(tab) {
   const saveEl = $('#status-save');
   if (tab) {
     if (tab.dirty) {
@@ -525,15 +546,11 @@ function updateStatus(mdOverride) {
   } else {
     saveEl.textContent = '';
   }
-  let md = mdOverride;
-  if (md === undefined) {
-    md = tab ? (tab.id === state.activeId && vditor ? getEditorMarkdown() : tab.content) : '';
-  }
+}
+
+function updateStats(md) {
   const st = Editor.countStats(md);
   $('#status-words').textContent = `${st.words} 字 · ${st.chars} 字符`;
-  const mode = vditor ? Editor.currentMode(vditor) : 'ir';
-  $('#status-mode').textContent = mode === 'sv' ? '源码模式' : '即时渲染';
-  updateTitle();
 }
 
 function updateTitle() {
@@ -549,8 +566,10 @@ function updateTitle() {
 
 /* ------------------------------ 主题与布局 ------------------------------ */
 function updateSetting(patch) {
+  const wasVisible = outlineVisible();
   Object.assign(state.settings, patch);
   applyAllSettings();
+  if (!wasVisible && outlineVisible()) updateOutline();
   apiPost('/api/settings', patch).catch(() => {});
 }
 
@@ -613,10 +632,6 @@ function setSidebarVisible(v) {
 }
 function setSidebarTab(tab) {
   updateSetting({ sidebarTab: tab });
-  if (tab === 'outline') {
-    lastOutlineKey = '';
-    updateOutline();
-  }
 }
 
 function zoomFont(delta) {
@@ -657,7 +672,7 @@ function toggleSourceMode() {
   if (!vditor) return;
   const cur = Editor.currentMode(vditor);
   const target = cur === 'sv' ? 'ir' : 'sv';
-  if (target === 'sv') {
+  if (target === 'sv' && vditor.vditor.ir.element.querySelector('img[src^="/fs/"]')) {
     // 切到源码模式前先写入还原后的原文，避免源码里看到内部改写过的 /fs/ 路径
     syncCurrentTab();
     const tab = activeTab();
@@ -674,9 +689,7 @@ function toggleSourceMode() {
   state.sourceMode = target === 'sv';
   setTimeout(() => {
     updateStatus();
-    lastOutlineKey = '';
     updateOutline();
-    if (target === 'ir') fixImageSources();
   }, 60);
 }
 
@@ -710,6 +723,23 @@ function applyHeading(level) {
   if (!el) return;
   const actionBtn = el.children[0];
   if (level === 0) {
+    if (Editor.currentMode(vditor) === 'sv') {
+      const ta = vditor.vditor.sv.element;
+      const start = ta.value.slice(0, ta.selectionStart).lastIndexOf('\n') + 1;
+      const marker = /^#{1,6}[ \t]+/.exec(ta.value.slice(start));
+      if (marker) {
+        ta.setRangeText('', start, start + marker[0].length, 'preserve');
+        ta.dispatchEvent(new InputEvent('input', { bubbles: true }));
+      }
+      return;
+    }
+    // 右键移动光标时，隐藏工具栏的选中状态可能仍属于上一段。
+    if (Editor.currentMode(vditor) === 'ir') {
+      const node = window.getSelection()?.anchorNode;
+      const current = node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement;
+      if (!current?.closest('h1,h2,h3,h4,h5,h6')) return;
+      actionBtn.classList.add('vditor-menu--current');
+    }
     if (actionBtn.classList.contains('vditor-menu--current')) actionBtn.click();
     return;
   }
@@ -723,29 +753,68 @@ function insertSnippet(text) {
   vditor.insertValue(text);
 }
 
-function markCodeLanguageHints() {
-  document.querySelectorAll('.vditor-ir__node[data-type="code-block"] > .vditor-ir__marker--info').forEach((el) => {
+const codeInfoSelector = '.vditor-ir__node[data-type="code-block"] > .vditor-ir__marker--info';
+const decorationSelector = 'img[src], ' + codeInfoSelector;
+
+function decorateElement(el) {
+  if (el.tagName === 'IMG') {
+    fixImageSource(el);
+  } else {
     const t = (el.textContent || '').replace(/\u200b/g, '').trim();
     el.classList.toggle('code-lang-empty', !t);
-  });
+  }
 }
 
-let langHintTimer = null;
-function observeCodeHints() {
-  try {
-    const ir = vditor.vditor.ir && vditor.vditor.ir.element;
-    if (!ir || !window.MutationObserver) return;
-    const obs = new MutationObserver(() => {
-      clearTimeout(langHintTimer);
-      langHintTimer = setTimeout(() => {
-        markCodeLanguageHints();
-        fixImageSources();
-      }, 80);
-    });
-    obs.observe(ir, { childList: true, subtree: true, characterData: true });
-  } catch (e) {
-    /* ignore */
+// Vditor 默认把光标放到第一行，长代码块输入时会跳回顶部。
+// 在预览切换为源码后，用原点击位置定位光标。
+function placeCodeCaret(event) {
+  if (event.detail !== 1 || event.shiftKey || event.target.closest('.vditor-copy')) return;
+  const preview = event.target.closest('[data-type="code-block"] > pre.vditor-ir__preview');
+  if (!preview || !preview.parentElement.classList.contains('vditor-ir__node--expand')) return;
+  const code = preview.parentElement.querySelector('pre.vditor-ir__marker--pre > code');
+  if (!code) return;
+  const range = document.caretRangeFromPoint?.(event.clientX, event.clientY);
+  if (range && code.contains(range.startContainer)) {
+    window.getSelection().collapse(range.startContainer, range.startOffset);
   }
+}
+
+function selectedCodeBlock() {
+  const node = window.getSelection()?.anchorNode;
+  const el = node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement;
+  return el?.closest('[data-type="code-block"]');
+}
+
+function observeEditor() {
+  const ir = vditor.vditor.ir.element;
+  ir.addEventListener('click', placeCodeCaret);
+  // 输入事件中 Vditor 会重建代码块，分别在捕获和冒泡阶段保存、恢复滚动位置。
+  let codeScrollTop = 0;
+  ir.addEventListener('input', () => {
+    codeScrollTop = selectedCodeBlock()?.scrollTop || 0;
+  }, true);
+  ir.addEventListener('input', () => {
+    if (!codeScrollTop) return;
+    const block = selectedCodeBlock();
+    if (block) block.scrollTop = codeScrollTop;
+  });
+  ir.addEventListener('input', markPendingInput, true);
+  vditor.vditor.sv.element.addEventListener('input', markPendingInput, true);
+
+  // 只处理新增的子树和发生变化的语言标记、图片。
+  const decorations = new MutationObserver((records) => {
+    for (const { target, addedNodes } of records) {
+      const el = target.nodeType === Node.ELEMENT_NODE ? target : target.parentElement;
+      if (!el || !el.isConnected) continue;
+      if (el.matches(decorationSelector)) decorateElement(el);
+      for (const node of addedNodes) {
+        if (node.nodeType !== Node.ELEMENT_NODE || !node.isConnected) continue;
+        if (node.matches(decorationSelector)) decorateElement(node);
+        if (node.childElementCount) node.querySelectorAll(decorationSelector).forEach(decorateElement);
+      }
+    }
+  });
+  decorations.observe(ir, { childList: true, subtree: true, characterData: true, attributeFilter: ['src'] });
 }
 
 function focusExpandedCodeBlock() {
@@ -765,7 +834,6 @@ function focusExpandedCodeBlock() {
   } catch (e) {
     /* ignore */
   }
-  markCodeLanguageHints();
 }
 
 function insertCodeBlock() {
@@ -839,25 +907,38 @@ async function pasteFromClipboard() {
   }
 }
 
-function showEditorContextMenu(x, y) {
+function headingItems(target) {
+  return ['一级标题', '二级标题', '三级标题', '四级标题', '五级标题', '六级标题', '正文段落'].map((label, i) => {
+    const level = i === 6 ? 0 : i + 1;
+    return {
+      label, accel: 'Ctrl+' + level,
+      action: () => {
+        // 跨段选区或焦点改变时，标题仍作用于右键命中的段落。
+        if (target) {
+          if (!target.isConnected) return;
+          const sel = window.getSelection();
+          if (!sel.rangeCount || !target.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+            sel.collapse(target, 0);
+          }
+        }
+        applyHeading(level);
+      },
+    };
+  });
+}
+
+function showEditorContextMenu(x, y, target) {
   const hasSel = !!getSelectedText();
   showContextMenu(x, y, [
     { label: '剪切', accel: 'Ctrl+X', enabled: hasSel, action: cutSelection },
     { label: '复制', accel: 'Ctrl+C', enabled: hasSel, action: copySelection },
     { label: '粘贴', accel: 'Ctrl+V', action: pasteFromClipboard },
     { type: 'sep' },
+    ...headingItems(target),
     {
       type: 'submenu',
-      label: '段落',
+      label: '其他段落格式',
       items: () => [
-        { label: '一级标题', accel: 'Ctrl+1', action: () => applyHeading(1) },
-        { label: '二级标题', accel: 'Ctrl+2', action: () => applyHeading(2) },
-        { label: '三级标题', accel: 'Ctrl+3', action: () => applyHeading(3) },
-        { label: '四级标题', accel: 'Ctrl+4', action: () => applyHeading(4) },
-        { label: '五级标题', accel: 'Ctrl+5', action: () => applyHeading(5) },
-        { label: '六级标题', accel: 'Ctrl+6', action: () => applyHeading(6) },
-        { label: '正文段落', accel: 'Ctrl+0', action: () => applyHeading(0) },
-        { type: 'sep' },
         { label: '引用', accel: 'Ctrl+Shift+Q', action: () => toolbarClick('quote') },
         { label: '无序列表', action: () => toolbarClick('list') },
         { label: '有序列表', action: () => toolbarClick('ordered-list') },
@@ -1022,13 +1103,7 @@ function renderMenus() {
     {
       label: '段落',
       items: () => [
-        { label: '一级标题', accel: 'Ctrl+1', action: () => applyHeading(1) },
-        { label: '二级标题', accel: 'Ctrl+2', action: () => applyHeading(2) },
-        { label: '三级标题', accel: 'Ctrl+3', action: () => applyHeading(3) },
-        { label: '四级标题', accel: 'Ctrl+4', action: () => applyHeading(4) },
-        { label: '五级标题', accel: 'Ctrl+5', action: () => applyHeading(5) },
-        { label: '六级标题', accel: 'Ctrl+6', action: () => applyHeading(6) },
-        { label: '正文段落', accel: 'Ctrl+0', action: () => applyHeading(0) },
+        ...headingItems(),
         { type: 'sep' },
         { label: '引用', accel: 'Ctrl+Shift+Q', action: () => toolbarClick('quote') },
         { label: '无序列表', action: () => toolbarClick('list') },
@@ -1294,7 +1369,8 @@ function bindChromeEvents() {
     if (!t.closest || !t.closest('.vditor-ir, .vditor-sv, .vditor-wysiwyg')) return;
     e.preventDefault();
     e.stopPropagation();
-    showEditorContextMenu(e.clientX, e.clientY);
+    const target = t.closest('.vditor-ir :is(p,h1,h2,h3,h4,h5,h6)');
+    showEditorContextMenu(e.clientX, e.clientY, target);
   });
 
   // 屏蔽其余区域的系统右键菜单（输入框除外）
@@ -1377,6 +1453,7 @@ function bindChromeEvents() {
 function openSettings() {
   openSettingsDialog({
     settings: state.settings,
+    docName: basename(activeTab()?.path),
     dataDir: state.dataDir,
     onChange: (patch) => updateSetting(patch),
     openDataDir: () => bridge.call('reveal_in_explorer', state.dataDir),
@@ -1389,13 +1466,13 @@ function bindScrollSpy() {
   content.addEventListener(
     'scroll',
     () => {
-      if (scrollThrottle) return;
+      if (scrollThrottle || !outlineVisible()) return;
       scrollThrottle = setTimeout(() => {
         scrollThrottle = 0;
         syncOutlineActive();
       }, 120);
     },
-    { passive: true }
+    { passive: true, capture: true }
   );
 }
 
@@ -1440,15 +1517,10 @@ async function init() {
     onInput: handleInput,
     onUpload: handleUpload,
     onLinkClick: handleLinkClick,
-    onKeydown: () => {},
-    onSelect: () => {},
-    onFocus: () => {},
-    onBlur: () => {},
-    onReady: () => {},
   });
 
   findBar = new FindBar(vditor, getEditorMarkdown);
-  observeCodeHints();
+  observeEditor();
   if (new URLSearchParams(location.search).has('debug')) window.__vditor = vditor;
   applyAllSettings();
   renderMenus();
@@ -1480,8 +1552,6 @@ async function init() {
   if (!state.tabs.length) {
     newTab(true);
   }
-  updateStatus();
-  updateOutline();
 }
 
 async function handleFileRenamed(oldPath, newPath, isDir) {

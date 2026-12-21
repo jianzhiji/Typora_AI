@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 APP_NAME = "TyporaLite"
 APP_VERSION = "1.0.0"
@@ -37,7 +37,8 @@ DEFAULT_SETTINGS = {
     "typewriter": False,
     "spellcheck": False,
     "showLineNumber": False,
-    "imageFolder": "assets",
+    "imageFolder": "",            # 留空时使用「文档名.assets」
+    "imageFolderVersion": 2,
     "recentFiles": [],
     "pinnedFiles": [],
     "lastFolder": "",
@@ -81,6 +82,9 @@ class Settings:
             if isinstance(raw, dict):
                 merged = dict(DEFAULT_SETTINGS)
                 merged.update({k: v for k, v in raw.items() if k in DEFAULT_SETTINGS})
+                # 仅迁移旧版默认值，升级后仍可手动指定固定的 assets 文件夹。
+                if "imageFolderVersion" not in raw and merged["imageFolder"] == "assets":
+                    merged["imageFolder"] = ""
                 if isinstance(merged.get("window"), dict):
                     w = dict(DEFAULT_SETTINGS["window"])
                     w.update(merged["window"])
@@ -189,24 +193,25 @@ def list_tree(dir_path: str) -> dict:
     if not d.exists() or not d.is_dir():
         raise FileNotFoundError(str(d))
     dirs, files = [], []
+    # 在 Windows 上复用目录枚举带回的文件属性，避免逐项重新查询磁盘。
     try:
-        entries = list(d.iterdir())
+        with os.scandir(d) as entries:
+            for entry in entries:
+                name = entry.name
+                if name.startswith(".") or name in HIDDEN_NAMES:
+                    continue
+                try:
+                    is_dir = entry.is_dir()
+                except OSError:
+                    continue
+                if is_dir:
+                    dirs.append({"name": name, "path": entry.path, "isDir": True})
+                else:
+                    ext = os.path.splitext(name)[1].lower()
+                    if ext in MD_EXTS:
+                        files.append({"name": name, "path": entry.path, "isDir": False, "ext": ext})
     except PermissionError:
-        entries = []
-    for e in entries:
-        name = e.name
-        if name.startswith(".") or name in HIDDEN_NAMES:
-            continue
-        try:
-            is_dir = e.is_dir()
-        except OSError:
-            continue
-        if is_dir:
-            dirs.append({"name": name, "path": str(e), "isDir": True})
-        else:
-            ext = e.suffix.lower()
-            if ext in MD_EXTS:
-                files.append({"name": name, "path": str(e), "isDir": False, "ext": ext})
+        pass
     dirs.sort(key=lambda x: x["name"].lower())
     files.sort(key=lambda x: x["name"].lower())
     return {"path": str(d), "name": d.name, "children": dirs + files}
@@ -263,12 +268,16 @@ def delete_entry(path: str) -> dict:
     return {"ok": True}
 
 
-def save_upload(doc_dir: str, filename: str, data: bytes, folder: str = "assets") -> dict:
-    """保存粘贴/拖入的图片到文档目录下的 assets 文件夹。"""
-    if not doc_dir or not Path(doc_dir).is_dir():
+def save_upload(doc_path: str, filename: str, data: bytes, folder: str = "") -> dict:
+    """将图片保存到当前文档的同名 .assets 文件夹，或用户指定的子目录。"""
+    doc = Path(doc_path)
+    if not doc.is_absolute() or not doc.name or not doc.parent.is_dir():
         raise FileNotFoundError("文档目录不存在")
+    folder = folder.strip() or f"{doc.stem}.assets"
+    if Path(folder).anchor or ".." in Path(folder).parts:
+        raise ValueError("请使用文档目录下的相对文件夹名称")
     safe = re.sub(r'[\\/:*?"<>|]+', "_", os.path.basename(filename or "image.png")).strip() or "image.png"
-    target_dir = Path(doc_dir) / (folder or "assets")
+    target_dir = doc.parent / folder
     target_dir.mkdir(parents=True, exist_ok=True)
     stem, suffix = os.path.splitext(safe)
     if not suffix:
@@ -279,7 +288,7 @@ def save_upload(doc_dir: str, filename: str, data: bytes, folder: str = "assets"
         candidate = target_dir / f"{stem}-{idx}{suffix}"
         idx += 1
     candidate.write_bytes(data)
-    rel = f"{(folder or 'assets').strip('/').replace(chr(92), '/')}/{candidate.name}"
+    rel = candidate.relative_to(doc.parent).as_posix()
     return {"path": rel, "abs": str(candidate), "name": candidate.name}
 
 
@@ -324,7 +333,7 @@ def _fix_export_images(html: str, doc_dir: str) -> str:
         attr, src = m.group(1), m.group(2)
         if re.match(r"^(https?:|data:|file:|blob:|mailto:|#|javascript:)", src, re.I):
             return m.group(0)
-        raw = src.split("#")[0].split("?")[0]
+        raw = unquote(src.split("#")[0].split("?")[0])
         if not raw:
             return m.group(0)
         if raw.startswith("/fs/"):
@@ -338,7 +347,7 @@ def _fix_export_images(html: str, doc_dir: str) -> str:
             candidate = Path(doc_dir) / raw
         try:
             if candidate.is_file():
-                return f'{attr}="file:///{quote(str(candidate).replace(chr(92), "/"))}"'
+                return f'{attr}="{candidate.as_uri()}"'
         except OSError:
             pass
         return m.group(0)

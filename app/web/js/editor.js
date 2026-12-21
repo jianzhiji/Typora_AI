@@ -2,6 +2,20 @@
 export const VENDOR_CDN = './vendor/vditor';
 export const THEME_PATH = './themes';
 
+// Vditor 的输入回调、查找和保存都用同一 Lute 实例做 IR → Markdown 转换。
+// 复用它已经读取的 HTML，避免额外读取 DOM。仅在输入完全相同时复用上一次结果。
+function cacheLastConversion(lute) {
+  if (typeof lute?.VditorIRDOM2Md !== 'function') return;
+  const convert = lute.VditorIRDOM2Md.bind(lute);
+  let last = null;
+  lute.VditorIRDOM2Md = (html) => {
+    if (last && last.html === html) return last.md;
+    const md = convert(html);
+    last = { html, md };
+    return md;
+  };
+}
+
 export function createEditor(host, handlers = {}) {
   return new Promise((resolve) => {
     let settled = false;
@@ -62,12 +76,14 @@ export function createEditor(host, handlers = {}) {
         click: (el) => handlers.onLinkClick && handlers.onLinkClick(el),
       },
       image: { isPreview: true },
-      input: (v) => handlers.onInput && handlers.onInput(v),
-      focus: (v) => handlers.onFocus && handlers.onFocus(v),
-      blur: (v) => handlers.onBlur && handlers.onBlur(v),
-      keydown: (e) => handlers.onKeydown && handlers.onKeydown(e),
-      select: (v) => handlers.onSelect && handlers.onSelect(v),
+      input: handlers.onInput,
+      // Vditor 会为 focus / blur 回调序列化全文，未使用时必须保持为空。
+      focus: handlers.onFocus,
+      blur: handlers.onBlur,
+      keydown: handlers.onKeydown,
+      select: handlers.onSelect,
       after: () => {
+        cacheLastConversion(vditor.vditor.lute);
         finish(vditor);
         handlers.onReady && handlers.onReady(vditor);
       },
@@ -125,7 +141,7 @@ export function extractOutline(vditor) {
   try {
     const mode = vditor.vditor.currentMode;
     if (mode === 'sv') {
-      const md = vditor.getValue() || '';
+      const md = vditor.vditor.sv.element.value;
       const lines = md.split('\n');
       let inFence = false;
       lines.forEach((line, i) => {
@@ -161,20 +177,34 @@ export function extractOutline(vditor) {
 export function scrollToOutlineItem(vditor, item) {
   try {
     if (item.el && item.el.isConnected) {
-      item.el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      item.el.scrollIntoView({ behavior: 'instant', block: 'start', inline: 'nearest' });
       return;
     }
     if (typeof item.line === 'number') {
       const ta = vditor.vditor.sv.element;
       if (ta) {
-        const lines = (ta.value || '').split('\n');
+        const text = ta.value;
         let pos = 0;
-        for (let i = 0; i < item.line && i < lines.length; i++) pos += lines[i].length + 1;
-        ta.focus();
+        for (let i = 0; i < item.line; i++) {
+          const end = text.indexOf('\n', pos);
+          if (end < 0) return;
+          pos = end + 1;
+        }
+        ta.focus({ preventScroll: true });
         ta.setSelectionRange(pos, pos);
-        const lineHeight = parseFloat(getComputedStyle(ta).lineHeight) || 24;
-        const container = ta.closest('.vditor-content') || ta.parentElement;
-        if (container) container.scrollTop = Math.max(0, item.line * lineHeight - container.clientHeight / 2);
+        // 源码区会自动折行，用相同宽度和排版测量标题前的实际高度。
+        const mirror = document.createElement('div');
+        const style = getComputedStyle(ta);
+        mirror.style.cssText = 'position:absolute;visibility:hidden;pointer-events:none;top:0;left:0';
+        for (const key of ['font', 'lineHeight', 'letterSpacing', 'whiteSpace', 'wordBreak', 'overflowWrap', 'tabSize']) {
+          mirror.style[key] = style[key];
+        }
+        mirror.style.width = (ta.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)) + 'px';
+        mirror.textContent = text.slice(0, pos);
+        ta.parentElement.appendChild(mirror);
+        const top = mirror.offsetHeight;
+        mirror.remove();
+        ta.scrollTo({ top, behavior: 'instant' });
       }
     }
   } catch (e) {
