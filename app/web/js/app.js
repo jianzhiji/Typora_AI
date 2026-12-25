@@ -2,8 +2,9 @@
 import { apiGet, apiPost, apiUpload, bridge, waitForBridge } from './api.js';
 import { createMenuBar, openModal, toast, icon, showContextMenu } from './ui.js';
 import * as Editor from './editor.js';
-import { FileTree, OutlineView } from './sidebar.js';
+import { FileTree, OutlineView, SearchPanel, QuickOpen } from './sidebar.js';
 import { FindBar } from './findbar.js';
+import { applyTableOperation } from './table.js';
 import { openSettingsDialog, openShortcutsDialog, openAboutDialog } from './settings.js';
 
 const $ = (s) => document.querySelector(s);
@@ -38,9 +39,17 @@ let vditor = null;
 let findBar = null;
 let fileTree = null;
 let outlineView = null;
+let searchPanel = null;
+let quickOpen = null;
+let tableToolbar = null;
+let tableToolbarTimer = 0;
+let lastTableCtx = null;
+let editorSelection = null;
 let outlineTimer = null;
 let saveTimer = null;
 let statsTimer = null;
+let sessionTimer = null;
+let restoringSession = false;
 let lastTitle = '';
 let lastThemeKey = '';
 let lastWidth = 0;
@@ -152,6 +161,56 @@ function renderTabs() {
   host.querySelector('.tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
   updateTitle();
   syncDirtyFlag();
+  scheduleSessionSave();
+}
+
+/* ------------------------------ 会话恢复 ------------------------------ */
+function sessionSnapshot() {
+  let budget = 1024 * 1024;
+  const tabs = state.tabs.slice(0, 40).map((t) => {
+    const item = { path: t.path, name: t.name };
+    // 无路径的新文档没有磁盘副本，只有把内容一起写入设置才能恢复。
+    if (!t.path && t.content && budget > 0) {
+      const content = String(t.content).slice(0, Math.min(200000, budget));
+      if (content) {
+        item.content = content;
+        budget -= content.length;
+      }
+    }
+    return item;
+  });
+  const active = state.tabs.findIndex((t) => t.id === state.activeId);
+  return { sessionTabs: tabs, sessionActive: Math.max(0, active) };
+}
+
+function scheduleSessionSave() {
+  if (!state.ready || restoringSession) return;
+  clearTimeout(sessionTimer);
+  sessionTimer = setTimeout(() => {
+    const snap = sessionSnapshot();
+    state.settings.sessionTabs = snap.sessionTabs;
+    state.settings.sessionActive = snap.sessionActive;
+    apiPost('/api/settings', snap).catch(() => {});
+  }, 200);
+}
+
+function flushSessionSave() {
+  if (!state.ready || restoringSession) return Promise.resolve();
+  clearTimeout(sessionTimer);
+  const snap = sessionSnapshot();
+  state.settings.sessionTabs = snap.sessionTabs;
+  state.settings.sessionActive = snap.sessionActive;
+  return apiPost('/api/settings', snap).catch(() => {});
+}
+
+// 「不保存并退出」时不要把这些未命名草稿留在下一次会话里。
+function discardSessionDrafts() {
+  const snap = sessionSnapshot();
+  snap.sessionTabs = snap.sessionTabs.filter((t) => t.path);
+  snap.sessionActive = 0;
+  state.settings.sessionTabs = snap.sessionTabs;
+  state.settings.sessionActive = 0;
+  return apiPost('/api/settings', snap).catch(() => {});
 }
 
 function syncCurrentTab() {
@@ -166,6 +225,9 @@ function syncCurrentTab() {
 
 function loadTabToEditor(tab) {
   if (!vditor) return;
+  lastTableCtx = null;
+  editorSelection = null;
+  hideTableToolbar();
   state.suppressInput = true;
   try {
     if (Editor.currentMode(vditor) === 'sv') Editor.switchMode(vditor, 'ir');
@@ -264,7 +326,7 @@ async function openFileDialog() {
   if (path) await openFile(path);
 }
 
-async function openFile(path, { activate = true } = {}) {
+async function openFile(path, { activate = true, addRecent = true, silent = false } = {}) {
   try {
     const existing = state.tabs.find((t) => t.path && samePath(t.path, path));
     if (existing) {
@@ -272,13 +334,20 @@ async function openFile(path, { activate = true } = {}) {
       return existing;
     }
     const data = await apiGet('/api/read', { path });
+    // 新窗口里的空白初始标签页在打开真实文件时直接复用，避免留下无用标签。
+    if (state.tabs.length === 1) {
+      const only = state.tabs[0];
+      if (!only.path && !only.content && !only.dirty) state.tabs.splice(0, 1);
+    }
     const tab = makeTab({ path: data.path, name: data.name, content: data.content, saved: data.content });
     state.tabs.push(tab);
-    apiPost('/api/recent/add', { path: data.path })
-      .then((r) => {
-        state.settings.recentFiles = r.recent || [];
-      })
-      .catch(() => {});
+    if (addRecent) {
+      apiPost('/api/recent/add', { path: data.path })
+        .then((r) => {
+          state.settings.recentFiles = r.recent || [];
+        })
+        .catch(() => {});
+    }
     if (activate) {
       activateTab(tab.id);
       if (vditor) vditor.focus();
@@ -288,7 +357,7 @@ async function openFile(path, { activate = true } = {}) {
     }
     return tab;
   } catch (e) {
-    toast('打开失败：' + e.message);
+    if (!silent) toast('打开失败：' + e.message);
     return null;
   }
 }
@@ -304,6 +373,7 @@ function openFolder(path) {
   state.settings.lastFolder = path;
   apiPost('/api/settings', { lastFolder: path }).catch(() => {});
   fileTree.setRoot(path);
+  if (searchPanel) searchPanel.setRoot(path);
   updateSetting({ sidebarVisible: true, sidebarTab: 'files' });
   const tab = activeTab();
   if (tab && tab.path && isUnder(path, tab.path)) fileTree.expandTo(tab.path);
@@ -624,6 +694,7 @@ function applyAllSettings() {
   });
   $('#sidebar-files').classList.toggle('hidden', s.sidebarTab !== 'files');
   $('#sidebar-outline').classList.toggle('hidden', s.sidebarTab !== 'outline');
+  $('#sidebar-search').classList.toggle('hidden', s.sidebarTab !== 'search');
   const isFiles = s.sidebarTab === 'files';
   $('#btn-sidebar-folder').style.display = isFiles ? '' : 'none';
   $('#btn-sidebar-refresh').style.display = isFiles ? '' : 'none';
@@ -634,6 +705,7 @@ function setSidebarVisible(v) {
 }
 function setSidebarTab(tab) {
   updateSetting({ sidebarTab: tab });
+  if (tab === 'search') setTimeout(() => searchPanel && searchPanel.focus(), 30);
 }
 
 function zoomFont(delta) {
@@ -692,6 +764,8 @@ function toggleSourceMode() {
   setTimeout(() => {
     updateStatus();
     updateOutline();
+    if (findBar && findBar.isOpen) findBar.refresh();
+    scheduleTableToolbar();
   }, 60);
 }
 
@@ -755,6 +829,223 @@ function insertSnippet(text) {
   vditor.insertValue(text);
 }
 
+/* ------------------------------ 编辑器选区记忆 ------------------------------ */
+// 打开菜单或对话框后焦点会离开编辑器，插入内容前需要恢复到用户原来的光标位置。
+function rememberEditorSelection() {
+  if (!vditor || !state.ready) return;
+  try {
+    if (Editor.currentMode(vditor) === 'sv') {
+      const ta = vditor.vditor.sv.element;
+      if (ta && document.activeElement === ta) {
+        editorSelection = { kind: 'sv', start: ta.selectionStart, end: ta.selectionEnd };
+      }
+      return;
+    }
+    const ir = vditor.vditor.ir.element;
+    if (!ir) return;
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return;
+    const range = sel.getRangeAt(0);
+    if (ir.contains(range.commonAncestorContainer)) {
+      editorSelection = { kind: 'ir', range: range.cloneRange() };
+    }
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+function restoreEditorSelection() {
+  if (!vditor) return false;
+  try {
+    const saved = editorSelection;
+    if (!saved) return false;
+    const mode = Editor.currentMode(vditor);
+    if (saved.kind === 'sv' && mode === 'sv') {
+      const ta = vditor.vditor.sv.element;
+      ta.focus();
+      ta.setSelectionRange(saved.start, saved.end);
+      return true;
+    }
+    if (saved.kind === 'ir' && mode === 'ir') {
+      const ir = vditor.vditor.ir.element;
+      if (!ir || !saved.range || !ir.contains(saved.range.commonAncestorContainer)) return false;
+      vditor.focus();
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(saved.range);
+      return true;
+    }
+  } catch (e) {
+    /* ignore */
+  }
+  return false;
+}
+
+/* ------------------------------ 插入表格 ------------------------------ */
+const TABLE_SIZE_KEY = 'typoralite.tableSize';
+
+function lastTableSize() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(TABLE_SIZE_KEY) || '{}');
+    return {
+      cols: Math.max(1, Math.min(30, parseInt(raw.cols, 10) || 3)),
+      rows: Math.max(1, Math.min(100, parseInt(raw.rows, 10) || 4)),
+    };
+  } catch (e) {
+    return { cols: 3, rows: 4 };
+  }
+}
+
+function insertTableAtCursor(rows, cols) {
+  const line = (cells) => `| ${cells.join(' | ')} |`;
+  const sourceMode = Editor.currentMode(vditor) === 'sv';
+  // 用一次性占位符定位新表格，避免误伤文档里已有的同名文本。
+  const placeholder = 'TLNEWTABLE' + Math.random().toString(36).slice(2, 8).toUpperCase();
+  const bodyRows = Math.max(0, rows - 1);
+
+  if (sourceMode) {
+    // 源码模式直接在光标处插入原始 Markdown。
+    const lines = [
+      line(Array(cols).fill('')),
+      line(Array(cols).fill('---')),
+      ...Array.from({ length: bodyRows }, () => line(Array(cols).fill(''))),
+    ];
+    try {
+      if (!restoreEditorSelection()) vditor.focus();
+      vditor.insertValue(lines.join('\n'));
+    } catch (e) {
+      toast('插入表格失败');
+    }
+    return;
+  }
+
+  const md = [
+    line(Array.from({ length: cols }, (_, i) => (i === 0 ? placeholder : ''))),
+    line(Array(cols).fill('---')),
+    ...Array.from({ length: bodyRows }, () => line(Array(cols).fill(''))),
+  ].join('\n');
+  const head = Array.from({ length: cols }, (_, i) => `<th>${i === 0 ? placeholder : ''}</th>`).join('');
+  const body = Array.from({ length: bodyRows }, () =>
+    `<tr>${Array.from({ length: cols }, () => '<td></td>').join('')}</tr>`
+  ).join('');
+  const html = `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+
+  let inserted = false;
+  try {
+    // 菜单/对话框会抢走焦点，先恢复到用户打开对话框前的光标位置。
+    if (!restoreEditorSelection()) vditor.focus();
+    // insertHTML 会在当前光标处拆分段落并插入块级表格；
+    // insertMD / insertValue 只能插到段落之后或行内，无法精确落在光标位置。
+    inserted = document.execCommand('insertHTML', false, html);
+  } catch (e) {
+    inserted = false;
+  }
+  if (!inserted) {
+    try {
+      vditor.insertMD(md);
+    } catch (e) {
+      toast('插入表格失败');
+      return;
+    }
+  }
+
+  // 表格渲染后清掉占位符，把光标放到第一个表头单元格；渲染慢时重试几次。
+  let tries = 0;
+  const tryFocus = () => {
+    if (focusNewTableCell(placeholder)) return;
+    if (++tries < 6) setTimeout(tryFocus, 120);
+  };
+  setTimeout(tryFocus, 60);
+}
+
+function focusNewTableCell(placeholder) {
+  if (!vditor || !placeholder) return false;
+  const cells = Array.from(document.querySelectorAll('.vditor-ir .vditor-reset th, .vditor-ir .vditor-reset td'));
+  const cell = cells.find((c) => (c.textContent || '').includes(placeholder));
+  if (!cell) return false;
+  const table = cell.closest('table');
+  const tables = Array.from(document.querySelectorAll('.vditor-ir .vditor-reset table'));
+  const tableIndex = tables.indexOf(table);
+  const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+  let textNode = null;
+  let node;
+  while ((node = walker.nextNode())) {
+    if (node.nodeValue.includes(placeholder)) {
+      textNode = node;
+      break;
+    }
+  }
+  if (!textNode) return false;
+  const start = textNode.nodeValue.indexOf(placeholder);
+  try {
+    vditor.focus();
+    const range = document.createRange();
+    range.setStart(textNode, start);
+    range.setEnd(textNode, start + placeholder.length);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    const ok = document.execCommand('delete', false);
+    if (!ok) {
+      textNode.nodeValue = textNode.nodeValue.replace(placeholder, '');
+      cell.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContent' }));
+    }
+  } catch (e) {
+    textNode.nodeValue = textNode.nodeValue.replace(placeholder, '');
+  }
+  setTimeout(() => restoreTableCell({ tableIndex, row: 0, col: 0 }), 60);
+  return true;
+}
+
+function insertTableDialog() {
+  if (!vditor) return;
+  rememberEditorSelection();
+  const last = lastTableSize();
+  const wrap = document.createElement('div');
+  wrap.className = 'insert-table';
+  wrap.innerHTML = `
+    <div class="insert-table-fields">
+      <label><span>列</span><input class="field-input insert-table-input" type="number" min="1" max="30" step="1" value="${last.cols}" inputmode="numeric"></label>
+      <label><span>行</span><input class="field-input insert-table-input" type="number" min="1" max="100" step="1" value="${last.rows}" inputmode="numeric"></label>
+    </div>
+    <div class="insert-table-hint">行数包含表头行，最多 30 列 / 100 行</div>`;
+  const [colsInput, rowsInput] = wrap.querySelectorAll('input');
+  let modal = null;
+  const submit = () => {
+    const cols = parseInt(colsInput.value, 10);
+    const rows = parseInt(rowsInput.value, 10);
+    if (!Number.isFinite(cols) || !Number.isFinite(rows) || cols < 1 || rows < 1 || cols > 30 || rows > 100) {
+      toast('请输入 1–30 列、1–100 行');
+      return false;
+    }
+    try {
+      localStorage.setItem(TABLE_SIZE_KEY, JSON.stringify({ cols, rows }));
+    } catch (e) {
+      /* ignore */
+    }
+    insertTableAtCursor(rows, cols);
+    return true;
+  };
+  modal = openModal({
+    title: '插入表格',
+    width: 380,
+    body: wrap,
+    footer: [
+      { label: '取消' },
+      { label: '确定', className: 'primary', onClick: () => (submit() ? undefined : false) },
+    ],
+  });
+  setTimeout(() => {
+    colsInput.focus();
+    colsInput.select();
+  }, 30);
+  wrap.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    if (submit()) modal.close();
+  });
+}
+
 const codeInfoSelector = '.vditor-ir__node[data-type="code-block"] > .vditor-ir__marker--info';
 const decorationSelector = 'img[src], ' + codeInfoSelector;
 
@@ -801,7 +1092,12 @@ function observeEditor() {
     if (block) block.scrollTop = codeScrollTop;
   });
   ir.addEventListener('input', markPendingInput, true);
-  vditor.vditor.sv.element.addEventListener('input', markPendingInput, true);
+  const svEl = vditor.vditor.sv.element;
+  svEl.addEventListener('input', markPendingInput, true);
+  // 源码模式的 textarea 选区在部分环境下不会触发 selectionchange，补充记录。
+  svEl.addEventListener('keyup', rememberEditorSelection);
+  svEl.addEventListener('mouseup', rememberEditorSelection);
+  svEl.addEventListener('select', rememberEditorSelection);
 
   // 只处理新增的子树和发生变化的语言标记、图片。
   const decorations = new MutationObserver((records) => {
@@ -841,6 +1137,184 @@ function focusExpandedCodeBlock() {
 function insertCodeBlock() {
   toolbarClick('code');
   setTimeout(focusExpandedCodeBlock, 80);
+}
+
+/* ------------------------------ 表格编辑 ------------------------------ */
+const TABLE_TOOL_BUTTONS = [
+  ['row-above', '↑行', '在上方插入行'],
+  ['row-below', '↓行', '在下方插入行'],
+  ['row-delete', '×行', '删除当前行'],
+  ['col-left', '←列', '在左侧插入列'],
+  ['col-right', '→列', '在右侧插入列'],
+  ['col-delete', '×列', '删除当前列'],
+  ['align-left', '左', '左对齐'],
+  ['align-center', '中', '居中对齐'],
+  ['align-right', '右', '右对齐'],
+  ['delete', '删表', '删除整个表格'],
+];
+
+function ensureTableToolbar() {
+  if (tableToolbar) return tableToolbar;
+  tableToolbar = $('#table-toolbar');
+  tableToolbar.innerHTML = TABLE_TOOL_BUTTONS.map(([op, label, title]) =>
+    `<button type="button" data-table-op="${op}" title="${title}">${label}</button>`
+  ).join('');
+  tableToolbar.addEventListener('mousedown', (e) => {
+    // 保持表格内的选区，否则点击工具栏后找不到当前单元格。
+    e.preventDefault();
+  });
+  tableToolbar.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-table-op]');
+    if (!btn) return;
+    // 重渲染后选区偶尔会短暂丢失，用工具栏显示时记录的位置兜底。
+    const ctx = currentTableContext() || lastTableCtx;
+    if (ctx) applyTableOp(btn.dataset.tableOp, ctx);
+  });
+  return tableToolbar;
+}
+
+function currentTableSelection() {
+  const sel = window.getSelection();
+  if (!sel || !sel.anchorNode) return null;
+  const node = sel.anchorNode.nodeType === Node.ELEMENT_NODE ? sel.anchorNode : sel.anchorNode.parentElement;
+  if (!node || !node.closest) return null;
+  const table = node.closest('table');
+  if (!table || !table.closest('.vditor-ir')) return null;
+  const cell = node.closest('td,th');
+  if (!cell || !table.contains(cell)) return null;
+  return { table, cell };
+}
+
+function tableContextOf(table, cell) {
+  if (!table || !cell) return null;
+  const tables = Array.from(document.querySelectorAll('.vditor-ir .vditor-reset table'));
+  const tableIndex = tables.indexOf(table);
+  const row = cell.closest('tr');
+  if (tableIndex < 0 || !row) return null;
+  return { tableIndex, row: row.rowIndex, col: cell.cellIndex };
+}
+
+function currentTableContext() {
+  const sel = currentTableSelection();
+  return sel ? tableContextOf(sel.table, sel.cell) : null;
+}
+
+function hideTableToolbar() {
+  if (tableToolbar) tableToolbar.classList.add('hidden');
+}
+
+function updateTableToolbar() {
+  const toolbar = ensureTableToolbar();
+  if (!vditor || Editor.currentMode(vditor) !== 'ir') {
+    hideTableToolbar();
+    return;
+  }
+  const sel = currentTableSelection();
+  if (!sel) {
+    hideTableToolbar();
+    return;
+  }
+  const rect = sel.table.getBoundingClientRect();
+  if (!rect.width || !rect.height) {
+    hideTableToolbar();
+    return;
+  }
+  lastTableCtx = currentTableContext();
+  toolbar.classList.remove('hidden');
+  const tw = toolbar.offsetWidth;
+  const th = toolbar.offsetHeight;
+  let left = rect.left + rect.width / 2 - tw / 2;
+  left = Math.max(8, Math.min(left, window.innerWidth - tw - 8));
+  let top = rect.top - th - 8;
+  if (top < 64) top = Math.min(window.innerHeight - th - 8, rect.bottom + 8);
+  toolbar.style.left = Math.round(left) + 'px';
+  toolbar.style.top = Math.round(top) + 'px';
+}
+
+function scheduleTableToolbar() {
+  clearTimeout(tableToolbarTimer);
+  tableToolbarTimer = setTimeout(updateTableToolbar, 100);
+}
+
+function restoreTableCell(target) {
+  if (!vditor || !target) return;
+  const tables = document.querySelectorAll('.vditor-ir .vditor-reset table');
+  const table = tables[target.tableIndex];
+  if (!table) return;
+  const row = table.rows[Math.max(0, Math.min(target.row, table.rows.length - 1))];
+  if (!row) return;
+  const cell = row.cells[Math.max(0, Math.min(target.col, row.cells.length - 1))];
+  if (!cell) return;
+  try {
+    vditor.focus();
+    const range = document.createRange();
+    range.selectNodeContents(cell);
+    range.collapse(false);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    cell.scrollIntoView({ block: 'nearest' });
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+function applyTableOp(op, ctx) {
+  if (!vditor || !ctx) return;
+  const before = getEditorMarkdown();
+  const res = applyTableOperation(before, ctx, op);
+  if (res.error) {
+    toast(res.error);
+    return;
+  }
+  if (res.md === before) return;
+  const scroller = $('.vditor-content');
+  const scrollTop = scroller ? scroller.scrollTop : 0;
+  state.suppressInput = true;
+  try {
+    vditor.setValue(res.md, false);
+  } catch (e) {
+    toast('表格操作失败');
+    return;
+  } finally {
+    state.suppressInput = false;
+  }
+  if (scroller) scroller.scrollTop = scrollTop;
+  const value = getEditorMarkdown();
+  handleInput(value);
+  updateStats(value);
+  scheduleOutline();
+  scheduleAutoSave();
+  if (res.target) {
+    lastTableCtx = res.target;
+    setTimeout(() => {
+      restoreTableCell(res.target);
+      updateTableToolbar();
+    }, 90);
+  } else {
+    lastTableCtx = null;
+    hideTableToolbar();
+  }
+}
+
+function tableContextMenuItems(info) {
+  const ctx = tableContextOf(info.table, info.cell);
+  if (!ctx) return [];
+  return [
+    { label: '在上方插入行', action: () => applyTableOp('row-above', ctx) },
+    { label: '在下方插入行', action: () => applyTableOp('row-below', ctx) },
+    { label: '删除当前行', action: () => applyTableOp('row-delete', ctx) },
+    { type: 'sep' },
+    { label: '在左侧插入列', action: () => applyTableOp('col-left', ctx) },
+    { label: '在右侧插入列', action: () => applyTableOp('col-right', ctx) },
+    { label: '删除当前列', action: () => applyTableOp('col-delete', ctx) },
+    { type: 'sep' },
+    { label: '左对齐', action: () => applyTableOp('align-left', ctx) },
+    { label: '居中对齐', action: () => applyTableOp('align-center', ctx) },
+    { label: '右对齐', action: () => applyTableOp('align-right', ctx) },
+    { type: 'sep' },
+    { label: '删除表格', action: () => applyTableOp('delete', ctx) },
+  ];
 }
 
 function getSelectedText() {
@@ -929,7 +1403,7 @@ function headingItems(target) {
   });
 }
 
-function showEditorContextMenu(x, y, target) {
+function showEditorContextMenu(x, y, target, tableInfo = null) {
   const hasSel = !!getSelectedText();
   showContextMenu(x, y, [
     { label: '剪切', accel: 'Ctrl+X', enabled: hasSel, action: cutSelection },
@@ -948,10 +1422,11 @@ function showEditorContextMenu(x, y, target) {
         { type: 'sep' },
         { label: '代码块', accel: 'Ctrl+Shift+K', action: () => insertCodeBlock() },
         { label: '数学公式块', action: () => insertSnippet('$$\n\n$$') },
-        { label: '表格', action: () => toolbarClick('table') },
+        { label: '表格', action: () => insertTableDialog() },
         { label: '分割线', action: () => toolbarClick('line') },
       ],
     },
+    ...(tableInfo ? [{ type: 'submenu', label: '表格', items: () => tableContextMenuItems(tableInfo) }] : []),
     { type: 'sep' },
     { label: '加粗', accel: 'Ctrl+B', action: () => toolbarClick('bold') },
     { label: '斜体', accel: 'Ctrl+I', action: () => toolbarClick('italic') },
@@ -960,7 +1435,7 @@ function showEditorContextMenu(x, y, target) {
     { type: 'sep' },
     { label: '插入链接', accel: 'Ctrl+K', action: () => toolbarClick('link') },
     { label: '插入图片', action: () => toolbarClick('upload') },
-    { label: '插入表格', action: () => toolbarClick('table') },
+    { label: '插入表格', action: () => insertTableDialog() },
     { label: '插入代码块', accel: 'Ctrl+Shift+K', action: insertCodeBlock },
     { type: 'sep' },
     { label: '查找', accel: 'Ctrl+F', action: () => findBar.open(false) },
@@ -1034,6 +1509,151 @@ async function exportDoc(kind) {
   }
 }
 
+/* ------------------------------ 全局搜索 / 快速打开 ------------------------------ */
+function openGlobalSearch() {
+  setSidebarVisible(true);
+  setSidebarTab('search');
+  if (searchPanel) {
+    searchPanel.setRoot(state.workspace || '');
+    setTimeout(() => searchPanel.focus(), 30);
+  }
+  if (!state.workspace) toast('请先打开文件夹（Ctrl+Shift+O）', 2600);
+}
+
+async function openSearchResult(path, line, query, options) {
+  const tab = await openFile(path);
+  if (!tab) return;
+  setTimeout(() => revealLineInEditor(tab, line, query, options), 60);
+}
+
+function plainFromMarkdownLine(line) {
+  return String(line || '')
+    .replace(/^\s{0,3}(#{1,6}\s+|>\s?|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)/, '')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/[*_~`]/g, '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/\\([\\`*_{}\[\]()#+\-.!|>])/g, '$1')
+    .trim();
+}
+
+function findTextInEditor(needle, options = {}, scope = null, skip = 0) {
+  const text = String(needle || '');
+  if (!text || !vditor) return null;
+  const ir = vditor.vditor.ir && vditor.vditor.ir.element;
+  if (!ir) return null;
+  const root = scope || ir.querySelector(':scope > .vditor-reset') || ir;
+  const caseSensitive = !!options.caseSensitive;
+  const candidates = [text];
+  if (text.length > 16) candidates.push(text.slice(0, 16), text.slice(0, 8));
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: (node) => {
+      const parent = node.parentElement;
+      if (!parent || !node.nodeValue) return NodeFilter.FILTER_REJECT;
+      if (parent.closest('.vditor-ir__marker, .vditor-ir__marker--info, .vditor-copy, script, style')) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      if (!parent.getClientRects().length) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  const nodes = [];
+  let node;
+  while ((node = walker.nextNode())) nodes.push(node);
+  let seen = 0;
+  for (let ci = 0; ci < candidates.length; ci++) {
+    const candidate = candidates[ci];
+    const needleText = caseSensitive ? candidate : candidate.toLowerCase();
+    for (const n of nodes) {
+      const raw = n.nodeValue;
+      const hay = caseSensitive ? raw : raw.toLowerCase();
+      let from = 0;
+      let idx;
+      while ((idx = hay.indexOf(needleText, from)) >= 0) {
+        if (seen >= skip) {
+          const block = n.parentElement.closest('p,li,h1,h2,h3,h4,h5,h6,pre,td,th,blockquote');
+          return { node: n, offset: idx, length: candidate.length, block };
+        }
+        seen++;
+        from = idx + Math.max(1, needleText.length);
+      }
+    }
+    // 只有完整行文本使用“第 N 次出现”，缩短的后备匹配从头开始。
+    skip = 0;
+  }
+  return null;
+}
+
+function flashBlock(block) {
+  if (!block) return;
+  block.classList.add('search-flash');
+  setTimeout(() => block.classList.remove('search-flash'), 1600);
+}
+
+function revealLineInEditor(tab, lineNo, query, options = {}) {
+  if (!vditor || !tab) return;
+  const line = Math.max(1, Number(lineNo) || 1);
+  if (Editor.currentMode(vditor) === 'sv') {
+    const ta = vditor.vditor.sv.element;
+    const lines = (ta.value || '').split('\n');
+    const idx = Math.min(line - 1, lines.length - 1);
+    const raw = lines[idx] || '';
+    let pos = 0;
+    for (let i = 0; i < idx; i++) pos += lines[i].length + 1;
+    let start = pos;
+    let end = pos + raw.length;
+    const needle = plainFromMarkdownLine(raw) || query || '';
+    if (needle) {
+      const at = raw.indexOf(needle);
+      if (at >= 0) {
+        start = pos + at;
+        end = start + needle.length;
+      }
+    }
+    ta.focus();
+    ta.setSelectionRange(start, end);
+    const container = ta.closest('.vditor-content');
+    if (container) {
+      const lh = parseFloat(getComputedStyle(ta).lineHeight) || 24;
+      container.scrollTop = Math.max(0, idx * lh - container.clientHeight / 2);
+    }
+    return;
+  }
+
+  const content = getEditorMarkdown() || tab.content || '';
+  const allLines = content.split('\n');
+  const rawLine = allLines[line - 1] || '';
+  const needle = plainFromMarkdownLine(rawLine);
+  // 同一行文本可能重复出现，按前面相同行的数量跳过，定位到正确的一处。
+  const skip = needle
+    ? allLines.slice(0, Math.max(0, line - 1)).filter((l) => plainFromMarkdownLine(l) === needle).length
+    : 0;
+  let target = findTextInEditor(needle, options, null, skip) || findTextInEditor(needle, options);
+  // 先定位到行，再在对应段落内精确选中搜索词。
+  if (target && target.block && query && query !== needle) {
+    target = findTextInEditor(query, {}, target.block) || target;
+  }
+  if (!target) target = findTextInEditor(query, options);
+  if (!target) {
+    if (query) findBar.openWith(query, options);
+    else toast(`已打开文件，但未能在视图中定位第 ${line} 行`);
+    return;
+  }
+  try {
+    vditor.focus();
+    const range = document.createRange();
+    range.setStart(target.node, target.offset);
+    range.setEnd(target.node, target.offset + target.length);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    if (target.block) target.block.scrollIntoView({ block: 'center', inline: 'nearest' });
+    flashBlock(target.block);
+  } catch (e) {
+    /* ignore */
+  }
+}
+
 /* ------------------------------ 菜单 ------------------------------ */
 function recentItems() {
   const recent = (state.settings.recentFiles || []).slice(0, 12);
@@ -1062,6 +1682,7 @@ function renderMenus() {
         { label: '新建', accel: 'Ctrl+N', action: () => newTab(true) },
         { label: '打开…', accel: 'Ctrl+O', action: openFileDialog },
         { label: '打开文件夹…', accel: 'Ctrl+Shift+O', action: openFolderDialog },
+        { label: '快速打开…', accel: 'Ctrl+P', action: () => quickOpen && quickOpen.open() },
         { type: 'submenu', label: '打开最近', items: recentItems },
         { type: 'sep' },
         { label: '保存', accel: 'Ctrl+S', action: () => saveTab(activeTab()) },
@@ -1094,6 +1715,7 @@ function renderMenus() {
         { type: 'sep' },
         { label: '查找', accel: 'Ctrl+F', action: () => findBar.open(false) },
         { label: '替换', accel: 'Ctrl+H', action: () => findBar.open(true) },
+        { label: '在文件夹中搜索', accel: 'Ctrl+Shift+F', action: openGlobalSearch },
         { type: 'sep' },
         {
           label: '全选',
@@ -1114,7 +1736,7 @@ function renderMenus() {
         { type: 'sep' },
         { label: '代码块', accel: 'Ctrl+Shift+K', action: () => insertCodeBlock() },
         { label: '数学公式块', action: () => insertSnippet('$$\n\n$$') },
-        { label: '表格', action: () => toolbarClick('table') },
+        { label: '表格', action: () => insertTableDialog() },
         { label: '分割线', action: () => toolbarClick('line') },
       ],
     },
@@ -1154,6 +1776,12 @@ function renderMenus() {
             setSidebarVisible(true);
             setSidebarTab('outline');
           },
+        },
+        {
+          label: '搜索',
+          type: 'check',
+          checked: () => state.settings.sidebarVisible && state.settings.sidebarTab === 'search',
+          action: openGlobalSearch,
         },
         {
           label: '显示侧边栏',
@@ -1245,6 +1873,9 @@ function bindShortcuts() {
         if (key === 'o') {
           e.preventDefault();
           openFolderDialog();
+        } else if (key === 'f') {
+          e.preventDefault();
+          openGlobalSearch();
         } else if (key === 's') {
           e.preventDefault();
           saveTabAs(activeTab());
@@ -1281,6 +1912,10 @@ function bindShortcuts() {
         case 'o':
           e.preventDefault();
           openFileDialog();
+          break;
+        case 'p':
+          e.preventDefault();
+          if (quickOpen) quickOpen.open();
           break;
         case 's':
           e.preventDefault();
@@ -1372,8 +2007,15 @@ function bindChromeEvents() {
     e.preventDefault();
     e.stopPropagation();
     const target = t.closest('.vditor-ir :is(p,h1,h2,h3,h4,h5,h6)');
-    showEditorContextMenu(e.clientX, e.clientY, target);
+    const cell = t.closest('td,th');
+    const table = cell ? cell.closest('table') : null;
+    showEditorContextMenu(e.clientX, e.clientY, target, table && cell ? { table, cell } : null);
   });
+
+  // 表格浮动工具栏：选区进入表格时显示，离开后隐藏
+  document.addEventListener('selectionchange', scheduleTableToolbar);
+  document.addEventListener('scroll', scheduleTableToolbar, true);
+  window.addEventListener('resize', scheduleTableToolbar);
 
   // 屏蔽其余区域的系统右键菜单（输入框除外）
   document.addEventListener('contextmenu', (e) => {
@@ -1414,14 +2056,20 @@ function bindChromeEvents() {
     /* ignore */
   }
 
-  // 选中文字变化（专注模式）
+  // 选中文字变化（专注模式 / 记住插入位置）
   document.addEventListener('selectionchange', () => {
+    rememberEditorSelection();
     if (state.focusMode) updateFocusBlock();
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) flushSessionSave();
   });
 
   // 关闭确认钩子
   window.__hasDirty = () => state.tabs.some((t) => t.dirty);
   window.__promptClose = () => {
+    flushSessionSave();
     const dirtyTabs = state.tabs.filter((t) => t.dirty);
     openModal({
       title: '未保存的更改',
@@ -1432,7 +2080,8 @@ function bindChromeEvents() {
         {
           label: '不保存并退出',
           className: 'danger',
-          onClick: () => {
+          onClick: async () => {
+            await discardSessionDrafts();
             bridge.call('force_close');
           },
         },
@@ -1444,6 +2093,7 @@ function bindChromeEvents() {
               const ok = await saveTab(t, { silent: true });
               if (!ok) return false;
             }
+            await flushSessionSave();
             bridge.call('force_close');
           },
         },
@@ -1512,6 +2162,14 @@ async function init() {
     onCopyPath: (p) => copyText(p),
   });
   fileTree.setPinned(state.settings.pinnedFiles || []);
+  searchPanel = new SearchPanel($('#sidebar-search'), {
+    onOpenResult: openSearchResult,
+  });
+  quickOpen = new QuickOpen({
+    getRoot: () => state.workspace,
+    getRecent: () => (state.settings && state.settings.recentFiles) || [],
+    onOpen: (p) => openFile(p),
+  });
 
   bindChromeEvents();
 
@@ -1521,7 +2179,12 @@ async function init() {
     onLinkClick: handleLinkClick,
   });
 
-  findBar = new FindBar(vditor, getEditorMarkdown);
+  findBar = new FindBar(vditor, getEditorMarkdown, {
+    onAfterReplaceAll: () => {
+      handleInput(getEditorMarkdown());
+      updateStatus();
+    },
+  });
   observeEditor();
   if (new URLSearchParams(location.search).has('debug')) window.__vditor = vditor;
   applyAllSettings();
@@ -1532,6 +2195,7 @@ async function init() {
   // 恢复上次文件夹
   state.workspace = state.settings.lastFolder || '';
   fileTree.setRoot(state.workspace);
+  searchPanel.setRoot(state.workspace);
 
   // 打开启动参数中的文件
   let info = null;
@@ -1549,6 +2213,31 @@ async function init() {
     if (state.tabs.length) {
       state.activeId = null;
       activateTab(state.tabs[0].id);
+    }
+  } else {
+    // 恢复上次打开的标签页；命令行/双击文件启动时以启动参数为准。
+    const sessionTabs = Array.isArray(state.settings.sessionTabs) ? state.settings.sessionTabs : [];
+    if (sessionTabs.length) {
+      restoringSession = true;
+      try {
+        for (const item of sessionTabs.slice(0, 40)) {
+          if (!item) continue;
+          if (item.path) {
+            await openFile(item.path, { activate: false, addRecent: false, silent: true });
+          } else if (typeof item.content === 'string') {
+            const tab = makeTab({ name: item.name || '未命名.md', content: item.content, saved: '' });
+            tab.dirty = !!item.content;
+            state.tabs.push(tab);
+          }
+        }
+      } finally {
+        restoringSession = false;
+      }
+      if (state.tabs.length) {
+        const idx = Math.max(0, Math.min(Number(state.settings.sessionActive) || 0, state.tabs.length - 1));
+        state.activeId = null;
+        activateTab(state.tabs[idx].id);
+      }
     }
   }
   if (!state.tabs.length) {
@@ -1575,6 +2264,7 @@ async function handleFileRenamed(oldPath, newPath, isDir) {
   if (state.workspace && samePath(state.workspace, oldPath)) {
     state.workspace = newPath;
     fileTree.setRoot(newPath);
+    if (searchPanel) searchPanel.setRoot(newPath);
   }
   // 同步置顶列表中的路径
   const pinned = state.settings.pinnedFiles || [];

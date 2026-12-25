@@ -41,6 +41,8 @@ DEFAULT_SETTINGS = {
     "imageFolderVersion": 2,
     "recentFiles": [],
     "pinnedFiles": [],
+    "sessionTabs": [],
+    "sessionActive": 0,
     "lastFolder": "",
     "window": {"width": 1320, "height": 860, "maximized": False},
 }
@@ -144,6 +146,15 @@ def _norm(path: str) -> str:
     return os.path.abspath(os.path.expanduser(path))
 
 
+def _decode_text(raw: bytes) -> str:
+    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def read_text_file(path: str) -> dict:
     p = Path(_norm(path))
     if not p.exists():
@@ -151,15 +162,7 @@ def read_text_file(path: str) -> dict:
     if p.is_dir():
         raise IsADirectoryError(str(p))
     raw = p.read_bytes()
-    text = None
-    for enc in ("utf-8-sig", "utf-8", "gb18030"):
-        try:
-            text = raw.decode(enc)
-            break
-        except UnicodeDecodeError:
-            continue
-    if text is None:
-        text = raw.decode("utf-8", errors="replace")
+    text = _decode_text(raw)
     st = p.stat()
     return {
         "path": str(p),
@@ -215,6 +218,96 @@ def list_tree(dir_path: str) -> dict:
     dirs.sort(key=lambda x: x["name"].lower())
     files.sort(key=lambda x: x["name"].lower())
     return {"path": str(d), "name": d.name, "children": dirs + files}
+
+
+def list_markdown_files(root: str, limit: int = 5000) -> dict:
+    """递归收集文件夹下的 Markdown 文件，用于快速打开。"""
+    r = Path(_norm(root))
+    if not r.exists() or not r.is_dir():
+        raise FileNotFoundError(str(r))
+    files = []
+    truncated = False
+    for dirpath, dirnames, filenames in os.walk(r):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if not d.startswith(".") and d not in HIDDEN_NAMES
+        )
+        for name in filenames:
+            if os.path.splitext(name)[1].lower() not in MD_EXTS:
+                continue
+            p = Path(dirpath) / name
+            try:
+                st = p.stat()
+                rel = p.relative_to(r).as_posix()
+            except (OSError, ValueError):
+                continue
+            files.append({
+                "path": str(p),
+                "name": name,
+                "rel": rel,
+                "mtime": st.st_mtime,
+                "size": st.st_size,
+            })
+            if len(files) >= limit:
+                truncated = True
+                break
+        if truncated:
+            break
+    files.sort(key=lambda x: x["rel"].lower())
+    return {"path": str(r), "files": files, "truncated": truncated}
+
+
+def search_files(root: str, query: str, case_sensitive: bool = False, use_regex: bool = False,
+                 limit: int = 300, max_files: int = 6000, max_file_size: int = 4 * 1024 * 1024) -> dict:
+    """在文件夹内对所有 Markdown 文件做逐行搜索。"""
+    q = (query or "").strip()
+    r = Path(_norm(root))
+    if not q:
+        return {"path": str(r), "results": [], "files": 0, "truncated": False}
+    if not r.exists() or not r.is_dir():
+        raise FileNotFoundError(str(r))
+    try:
+        pattern = re.compile(q if use_regex else re.escape(q), 0 if case_sensitive else re.IGNORECASE)
+    except re.error as e:
+        raise ValueError(f"正则表达式无效：{e}") from e
+
+    listing = list_markdown_files(str(r), limit=max_files)
+    results = []
+    scanned = 0
+    truncated = bool(listing["truncated"])
+    for info in listing["files"]:
+        if info["size"] > max_file_size:
+            continue
+        try:
+            text = _decode_text(Path(info["path"]).read_bytes())
+        except OSError:
+            continue
+        scanned += 1
+        for lineno, line in enumerate(text.splitlines(), 1):
+            m = pattern.search(line)
+            if not m:
+                continue
+            results.append({
+                "path": info["path"],
+                "name": info["name"],
+                "rel": info["rel"],
+                "line": lineno,
+                "column": m.start() + 1,
+                "text": line[:300],
+                "match": (m.group(0) or "")[:120],
+            })
+            if len(results) >= limit:
+                truncated = True
+                break
+        if len(results) >= limit:
+            break
+    return {
+        "path": str(r),
+        "results": results,
+        "files": scanned,
+        "totalFiles": len(listing["files"]),
+        "truncated": truncated,
+    }
 
 
 _BAD_NAME = re.compile(r'[\\/:*?"<>|]')

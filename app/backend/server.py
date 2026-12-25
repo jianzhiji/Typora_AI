@@ -125,6 +125,31 @@ def make_handler(ctx: AppContext):
                     if not root:
                         return self._error(400, "缺少 path")
                     return self._json(200, {"ok": True, **core.list_tree(root)})
+                if path == "/api/files":
+                    root = (query.get("path") or [""])[0]
+                    if not root:
+                        return self._error(400, "缺少 path")
+                    try:
+                        limit = int((query.get("limit") or ["5000"])[0])
+                    except ValueError:
+                        limit = 5000
+                    return self._json(200, {"ok": True, **core.list_markdown_files(root, max(1, min(limit, 20000)))})
+                if path == "/api/search":
+                    root = (query.get("path") or [""])[0]
+                    q = (query.get("q") or [""])[0]
+                    if not root:
+                        return self._error(400, "缺少 path")
+                    try:
+                        limit = int((query.get("limit") or ["300"])[0])
+                    except ValueError:
+                        limit = 300
+                    return self._json(200, {"ok": True, **core.search_files(
+                        root,
+                        q,
+                        case_sensitive=(query.get("case") or ["0"])[0] in ("1", "true"),
+                        use_regex=(query.get("regex") or ["0"])[0] in ("1", "true"),
+                        limit=max(1, min(limit, 1000)),
+                    )})
                 if path == "/api/read":
                     target = (query.get("path") or [""])[0]
                     if not target:
@@ -144,6 +169,8 @@ def make_handler(ctx: AppContext):
                 return self._error(404, "未知接口")
             except FileNotFoundError as e:
                 return self._error(404, f"文件不存在：{e}")
+            except ValueError as e:
+                return self._error(400, str(e))
             except Exception as e:  # noqa: BLE001
                 traceback.print_exc()
                 return self._error(500, str(e))

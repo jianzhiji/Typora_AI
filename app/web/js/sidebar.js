@@ -391,6 +391,358 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
+/* ------------------------------ 全局搜索 ------------------------------ */
+export class SearchPanel {
+  constructor(container, handlers = {}) {
+    this.el = container;
+    this.h = handlers;
+    this.root = '';
+    this.options = { caseSensitive: false, regex: false };
+    this.seq = 0;
+    this.timer = 0;
+    this.results = [];
+    this.build();
+  }
+
+  build() {
+    this.el.innerHTML = `
+      <div class="search-head">
+        <div class="search-input-wrap">
+          <input class="search-input" type="text" placeholder="在文件夹中搜索…" spellcheck="false" autocomplete="off">
+          <span class="search-opts">
+            <button type="button" class="find-opt" data-opt="case" title="区分大小写">Aa</button>
+            <button type="button" class="find-opt" data-opt="regex" title="正则表达式">.*</button>
+          </span>
+        </div>
+      </div>
+      <div class="search-status"></div>
+      <div class="search-results"></div>`;
+    this.input = this.el.querySelector('.search-input');
+    this.status = this.el.querySelector('.search-status');
+    this.list = this.el.querySelector('.search-results');
+    this.caseBtn = this.el.querySelector('[data-opt="case"]');
+    this.regexBtn = this.el.querySelector('[data-opt="regex"]');
+
+    this.input.addEventListener('input', () => this.schedule());
+    this.input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const first = this.list.querySelector('.search-hit');
+        if (first) first.click();
+      } else if (e.key === 'Escape') {
+        this.input.blur();
+      }
+    });
+    this.caseBtn.addEventListener('click', () => {
+      this.options.caseSensitive = !this.options.caseSensitive;
+      this.syncOptions();
+      if (this.input.value.trim()) this.run();
+    });
+    this.regexBtn.addEventListener('click', () => {
+      this.options.regex = !this.options.regex;
+      this.syncOptions();
+      if (this.input.value.trim()) this.run();
+    });
+    this.syncOptions();
+  }
+
+  syncOptions() {
+    this.caseBtn.classList.toggle('active', this.options.caseSensitive);
+    this.regexBtn.classList.toggle('active', this.options.regex);
+  }
+
+  setRoot(root) {
+    const next = root || '';
+    if (next === this.root) return;
+    this.root = next;
+    this.results = [];
+    this.list.innerHTML = '';
+    this.setStatus(this.root ? '输入关键词开始搜索' : '请先打开文件夹');
+  }
+
+  focus() {
+    if (!this.root) this.setStatus('请先打开文件夹');
+    this.input.focus();
+    this.input.select();
+  }
+
+  setStatus(text, isError = false) {
+    this.status.textContent = text || '';
+    this.status.classList.toggle('error', !!isError);
+  }
+
+  schedule() {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.run(), 220);
+  }
+
+  async run() {
+    const q = this.input.value.trim();
+    if (!this.root) {
+      this.setStatus('请先打开文件夹');
+      return;
+    }
+    if (!q) {
+      this.results = [];
+      this.list.innerHTML = '';
+      this.setStatus('输入关键词开始搜索');
+      return;
+    }
+    const seq = ++this.seq;
+    this.setStatus('正在搜索…');
+    try {
+      const res = await apiGet('/api/search', {
+        path: this.root,
+        q,
+        case: this.options.caseSensitive ? 1 : 0,
+        regex: this.options.regex ? 1 : 0,
+        limit: 300,
+      });
+      if (seq !== this.seq) return;
+      this.results = res.results || [];
+      this.render(q);
+      const total = this.results.length;
+      this.setStatus(
+        total
+          ? `共 ${total} 个结果${res.truncated ? '（仅显示前 300 条）' : ''}`
+          : '无匹配',
+        !total
+      );
+    } catch (e) {
+      if (seq !== this.seq) return;
+      this.results = [];
+      this.list.innerHTML = '';
+      this.setStatus(e.message || '搜索失败', true);
+    }
+  }
+
+  render(query) {
+    this.list.innerHTML = '';
+    if (!this.results.length) return;
+    const groups = new Map();
+    for (const r of this.results) {
+      let group = groups.get(r.path);
+      if (!group) {
+        group = { path: r.path, name: r.name, dir: r.rel.split('/').slice(0, -1).join('/'), items: [] };
+        groups.set(r.path, group);
+      }
+      group.items.push(r);
+    }
+    for (const g of groups.values()) {
+      const file = document.createElement('div');
+      file.className = 'search-file';
+      file.title = g.path;
+      file.innerHTML = `${icon('file', 'search-file-ic')}<span class="search-file-name"></span><span class="search-file-dir"></span><span class="search-file-count">${g.items.length}</span>`;
+      file.querySelector('.search-file-name').textContent = g.name;
+      file.querySelector('.search-file-dir').textContent = g.dir;
+      this.list.appendChild(file);
+      for (const r of g.items) {
+        const hit = document.createElement('button');
+        hit.type = 'button';
+        hit.className = 'search-hit';
+        hit.title = `${g.path}:${r.line}`;
+        const line = document.createElement('span');
+        line.className = 'search-hit-line';
+        line.textContent = String(r.line);
+        const text = document.createElement('span');
+        text.className = 'search-hit-text';
+        text.innerHTML = highlightSnippet(r.text || '', r.match || '');
+        hit.append(line, text);
+        hit.addEventListener('click', () => {
+          this.h.onOpenResult && this.h.onOpenResult(r.path, r.line, this.input.value.trim(), { ...this.options });
+        });
+        this.list.appendChild(hit);
+      }
+    }
+  }
+}
+
+function highlightSnippet(text, match) {
+  const src = String(text || '');
+  const needle = String(match || '');
+  if (!needle) return escapeHtml(src);
+  const idx = src.toLowerCase().indexOf(needle.toLowerCase());
+  if (idx < 0) return escapeHtml(src);
+  return (
+    escapeHtml(src.slice(0, idx)) +
+    '<mark>' + escapeHtml(src.slice(idx, idx + needle.length)) + '</mark>' +
+    escapeHtml(src.slice(idx + needle.length))
+  );
+}
+
+/* ------------------------------ 快速打开 ------------------------------ */
+export class QuickOpen {
+  constructor(handlers = {}) {
+    this.h = handlers;
+    this.rootEl = document.getElementById('palette-root');
+    this.files = [];
+    this.cacheRoot = '';
+    this.cacheTime = 0;
+    this.index = 0;
+    this.items = [];
+    this.loading = false;
+    this.build();
+  }
+
+  build() {
+    this.rootEl.innerHTML = `
+      <div class="palette-backdrop"></div>
+      <div class="palette" role="dialog" aria-label="快速打开">
+        <div class="palette-input-row">
+          ${icon('search', 'palette-ic')}
+          <input class="palette-input" type="text" placeholder="输入文件名或路径…" spellcheck="false" autocomplete="off">
+        </div>
+        <div class="palette-list"></div>
+        <div class="palette-foot"><span>↑↓ 选择 · Enter 打开 · Esc 关闭</span><span class="palette-count"></span></div>
+      </div>`;
+    this.input = this.rootEl.querySelector('.palette-input');
+    this.listEl = this.rootEl.querySelector('.palette-list');
+    this.countEl = this.rootEl.querySelector('.palette-count');
+    this.rootEl.querySelector('.palette-backdrop').addEventListener('mousedown', () => this.close());
+    this.input.addEventListener('input', () => {
+      this.index = 0;
+      this.render();
+    });
+    this.input.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        this.move(1);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        this.move(-1);
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        this.activate();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        this.close();
+      }
+    });
+  }
+
+  async open() {
+    this.rootEl.classList.remove('hidden');
+    this.rootEl.classList.add('open');
+    this.input.value = '';
+    this.index = 0;
+    this.items = [];
+    this.listEl.innerHTML = '<div class="palette-empty">正在读取文件…</div>';
+    this.input.focus();
+    await this.loadFiles();
+    this.render();
+  }
+
+  close() {
+    this.rootEl.classList.add('hidden');
+    this.rootEl.classList.remove('open');
+  }
+
+  isOpen() {
+    return !this.rootEl.classList.contains('hidden');
+  }
+
+  async loadFiles() {
+    const root = this.h.getRoot ? this.h.getRoot() : '';
+    if (root && this.cacheRoot === root && Date.now() - this.cacheTime < 30000) return;
+    this.loading = true;
+    try {
+      if (root) {
+        const res = await apiGet('/api/files', { path: root, limit: 8000 });
+        this.files = res.files || [];
+        this.cacheRoot = root;
+        this.cacheTime = Date.now();
+      } else {
+        const recent = (this.h.getRecent ? this.h.getRecent() : []).slice(0, 40);
+        this.files = recent.map((p) => ({ path: p, name: p.split(/[\\/]/).pop() || p, rel: p, mtime: 0 }));
+        this.cacheRoot = '';
+        this.cacheTime = Date.now();
+      }
+    } catch (e) {
+      this.files = [];
+    } finally {
+      this.loading = false;
+    }
+  }
+
+  filtered() {
+    const q = this.input.value.trim().toLowerCase();
+    if (!q) {
+      const list = this.files.slice();
+      if (this.cacheRoot) list.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
+      return list.slice(0, 80);
+    }
+    const terms = q.split(/\s+/).filter(Boolean);
+    const scored = [];
+    for (const f of this.files) {
+      const name = f.name.toLowerCase();
+      const rel = f.rel.toLowerCase();
+      if (!terms.every((t) => rel.includes(t))) continue;
+      let score = 0;
+      if (name === q) score += 120;
+      else if (name.startsWith(q)) score += 80;
+      else if (name.includes(q)) score += 50;
+      else if (rel.includes(q)) score += 20;
+      score -= Math.min(12, rel.split('/').length);
+      scored.push({ f, score });
+    }
+    scored.sort((a, b) => b.score - a.score || a.f.rel.localeCompare(b.f.rel));
+    return scored.slice(0, 80).map((x) => x.f);
+  }
+
+  render() {
+    this.items = this.filtered();
+    this.countEl.textContent = `${this.items.length} / ${this.files.length}`;
+    this.listEl.innerHTML = '';
+    if (!this.items.length) {
+      this.listEl.innerHTML = `<div class="palette-empty">${this.loading ? '正在读取文件…' : '没有匹配的文件'}</div>`;
+      return;
+    }
+    if (this.index >= this.items.length) this.index = this.items.length - 1;
+    this.items.forEach((f, i) => {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'palette-item' + (i === this.index ? ' active' : '');
+      item.dataset.index = String(i);
+      const slash = f.rel.lastIndexOf('/');
+      const dir = slash >= 0 ? f.rel.slice(0, slash) : '';
+      item.innerHTML = `${icon('file', 'palette-file-ic')}<span class="palette-name"></span><span class="palette-dir"></span>`;
+      item.querySelector('.palette-name').textContent = f.name;
+      item.querySelector('.palette-dir').textContent = dir;
+      item.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        this.index = i;
+        this.activate();
+      });
+      item.addEventListener('mouseenter', () => {
+        if (this.index === i) return;
+        this.index = i;
+        this.syncActive();
+      });
+      this.listEl.appendChild(item);
+    });
+    this.syncActive(true);
+  }
+
+  syncActive(scroll = false) {
+    const nodes = this.listEl.querySelectorAll('.palette-item');
+    nodes.forEach((n, i) => n.classList.toggle('active', i === this.index));
+    if (scroll) nodes[this.index]?.scrollIntoView({ block: 'nearest' });
+  }
+
+  move(delta) {
+    if (!this.items.length) return;
+    this.index = (this.index + delta + this.items.length) % this.items.length;
+    this.syncActive(true);
+  }
+
+  activate() {
+    const file = this.items[this.index];
+    if (!file) return;
+    this.close();
+    this.h.onOpen && this.h.onOpen(file.path);
+  }
+}
+
 /* ------------------------------ 大纲 ------------------------------ */
 export class OutlineView {
   constructor(container, onSelect) {

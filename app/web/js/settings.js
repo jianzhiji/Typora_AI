@@ -173,6 +173,8 @@ const SHORTCUTS = [
   ['新建标签页', 'Ctrl + N'],
   ['打开文件', 'Ctrl + O'],
   ['打开文件夹', 'Ctrl + Shift + O'],
+  ['快速打开', 'Ctrl + P'],
+  ['在文件夹中搜索', 'Ctrl + Shift + F'],
   ['保存', 'Ctrl + S'],
   ['另存为', 'Ctrl + Shift + S'],
   ['关闭标签页', 'Ctrl + W'],

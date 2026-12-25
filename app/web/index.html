@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>TyporaLite</title>
+<link rel="icon" href="data:,">
 <link rel="stylesheet" href="./vendor/vditor/dist/index.css">
 <link rel="stylesheet" href="./css/app.css">
 </head>
@@ -72,6 +73,7 @@
         <div class="sidebar-seg" id="sidebar-seg">
           <button data-tab="files" class="active">文件</button>
           <button data-tab="outline">大纲</button>
+          <button data-tab="search">搜索</button>
         </div>
         <div class="sidebar-head-actions">
           <button class="icon-btn sm" id="btn-sidebar-folder" title="打开文件夹"><svg><use href="#i-folder-open"/></svg></button>
@@ -80,6 +82,7 @@
       </div>
       <div id="sidebar-files" class="sidebar-panel"></div>
       <div id="sidebar-outline" class="sidebar-panel hidden"></div>
+      <div id="sidebar-search" class="sidebar-panel hidden"></div>
     </aside>
     <div id="sidebar-resizer"></div>
     <section id="editor-pane">
@@ -88,6 +91,11 @@
         <div class="find-row">
           <input type="text" id="find-input" placeholder="查找…" spellcheck="false" autocomplete="off">
           <span id="find-count" class="find-count">0/0</span>
+          <div class="find-opts">
+            <button type="button" class="find-opt" id="find-case" title="区分大小写">Aa</button>
+            <button type="button" class="find-opt" id="find-word" title="全字匹配">W</button>
+            <button type="button" class="find-opt" id="find-regex" title="正则表达式">.*</button>
+          </div>
           <button class="icon-btn sm" id="find-prev" title="上一个 (Shift+Enter)"><svg><use href="#i-arrow-up"/></svg></button>
           <button class="icon-btn sm" id="find-next" title="下一个 (Enter)"><svg><use href="#i-arrow-down"/></svg></button>
           <button class="icon-btn sm" id="find-close" title="关闭 (Esc)"><svg><use href="#i-x"/></svg></button>
@@ -117,6 +125,8 @@
 <div id="modal-root"></div>
 <div id="toast-root"></div>
 <div id="ctxmenu-root"></div>
+<div id="table-toolbar" class="hidden"></div>
+<div id="palette-root" class="hidden"></div>
 
 <script src="./vendor/vditor/dist/index.min.js"></script>
 <script type="module" src="./js/app.js"></script>
