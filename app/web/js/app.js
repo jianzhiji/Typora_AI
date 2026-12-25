@@ -149,6 +149,7 @@ function renderTabs() {
     });
     host.appendChild(el);
   }
+  host.querySelector('.tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
   updateTitle();
   syncDirtyFlag();
 }
@@ -341,7 +342,8 @@ async function saveTabAs(tab) {
   const content = tab.id === state.activeId && vditor ? getEditorMarkdown() : tab.content;
   const version = tab.editVersion;
   const dir = tab.path ? parentOf(tab.path) : state.workspace || '';
-  const path = await bridge.call('choose_save_file', tab.name || '未命名.md', dir);
+  const suggestedName = Editor.suggestFileName(content, tab.name);
+  const path = await bridge.call('choose_save_file', suggestedName, dir);
   if (!path) return false;
   try {
     await apiPost('/api/write', { path, content });

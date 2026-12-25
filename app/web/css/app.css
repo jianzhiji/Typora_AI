@@ -288,7 +288,8 @@ input, select, textarea { font-family: inherit; }
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
-  flex: 1;
+  /* 标签少时让新建按钮紧随最后一个标签，排满后只滚动标签区。 */
+  flex: 0 1 auto;
   min-width: 0;
 }
 #tabs::-webkit-scrollbar { display: none; }
@@ -351,7 +352,14 @@ input, select, textarea { font-family: inherit; }
 .tab .tab-close:hover { background: var(--bg-active); opacity: 1; }
 .tab .tab-close svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
 
-#tab-new { align-self: center; margin-left: 4px; }
+#tab-new {
+  align-self: flex-end;
+  margin-left: 3px;
+  color: var(--text);
+  cursor: pointer;
+}
+#tab-new svg { width: 20px; height: 20px; stroke-width: 2.3; }
+#tab-new:hover { color: var(--accent); background: var(--bg-selected); }
 
 /* ============================== 主区域 ============================== */
 #workspace {

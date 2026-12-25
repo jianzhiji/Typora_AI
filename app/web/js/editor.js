@@ -221,6 +221,26 @@ export function countStats(md) {
   return { words: cjk + words, chars, lines };
 }
 
+// 只解析首个非空行。独立的 Lute 实例不会按编辑器的排版设置给中英文加空格。
+export function suggestFileName(md, fallback = '未命名.md') {
+  const line = (md || '').trimStart().split(/[\r\n]/, 1)[0];
+  if (!line) return fallback;
+  const template = document.createElement('template');
+  template.innerHTML = window.Lute.New().Md2HTML(line);
+  const ext = fallback.match(/\.(?:md|markdown|mdown|mkd|mdx|txt)$/i)?.[0] || '.md';
+  let title = template.content.textContent
+    .replace(/[\u200b\ufeff]/g, '')
+    .replace(/[\\/:*?"<>|\x00-\x1f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (title.toLowerCase().endsWith(ext.toLowerCase())) title = title.slice(0, -ext.length);
+  // 留出路径空间，并避开 Windows 保留名、尾部句点和截断的代理对。
+  title = title.slice(0, 120).replace(/[\ud800-\udbff]$/, '').replace(/[. ]+$/, '');
+  if (!title) return fallback;
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(title)) title = '_' + title;
+  return title + ext;
+}
+
 export function plainText(md) {
   // 简单去 Markdown 标记，用于「导出纯文本」
   return (md || '')
