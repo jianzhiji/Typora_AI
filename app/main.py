@@ -49,7 +49,7 @@ def main() -> None:
         height=height,
         min_size=(960, 620),
         maximized=maximized,
-        background_color="#ffffff",
+        background_color="#17181a" if settings.get("theme") == "dark" else "#f6f6f7",
         text_select=True,
         zoomable=True,
         confirm_close=False,
@@ -74,22 +74,27 @@ def main() -> None:
             pass
         if api._force_close:
             return True
-        # 存在未保存修改：阻止关闭，并在后台线程通知前端弹出确认框
-        # （注意：不能在 UI 线程直接调用 evaluate_js，它会阻塞等待 UI 回调导致死锁）
-        if not api._dirty:
-            return True
+        # 让前端写完阅读位置和最后一次会话，再由 force_close 关闭窗口。
+        # 不在 UI 线程等待 JS 回调。
         import threading
 
         def _notify():
             try:
-                window.evaluate_js("window.__promptClose && window.__promptClose()")
+                handled = window.evaluate_js("typeof window.__promptClose === 'function' && (window.__promptClose(),true)")
             except Exception:
-                pass
+                handled = False
+            if not handled and not api._dirty:
+                api.force_close()
 
         threading.Thread(target=_notify, daemon=True).start()
         return False
 
+    def on_shown() -> None:
+        if settings["theme"] != "system":
+            api.set_title_theme(settings["theme"] == "dark")
+
     try:
+        window.events.shown += on_shown
         window.events.maximized += on_maximized
         window.events.restored += on_restored
         window.events.closing += on_closing

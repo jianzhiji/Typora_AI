@@ -13,7 +13,11 @@ if not errorlevel 1 (
   timeout /t 1 /nobreak >nul
   goto wait
 )
-if exist "%ROOT%dist\TyporaLite.exe" del /F /Q "%ROOT%dist\TyporaLite.exe"
 move /Y "%ROOT%dist\TyporaLite_new.exe" "%ROOT%dist\TyporaLite.exe"
+if errorlevel 1 (
+  echo Update failed. Close TyporaLite and run this file again.
+  pause
+  exit /b 1
+)
 echo Updated. Starting TyporaLite ...
 start "" "%ROOT%dist\TyporaLite.exe"

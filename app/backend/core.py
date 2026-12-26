@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import quote, unquote
 
 APP_NAME = "TyporaLite"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.3.0"
 
 MD_EXTS = {".md", ".markdown", ".mdown", ".mkd", ".mdx", ".txt"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico", ".avif"}
@@ -41,6 +41,7 @@ DEFAULT_SETTINGS = {
     "imageFolderVersion": 2,
     "recentFiles": [],
     "pinnedFiles": [],
+    "customTemplates": [],
     "sessionTabs": [],
     "sessionActive": 0,
     "lastFolder": "",
@@ -147,7 +148,7 @@ def _norm(path: str) -> str:
 
 
 def _decode_text(raw: bytes) -> str:
-    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+    for enc in (("utf-16",) if raw.startswith((b'\xff\xfe',b'\xfe\xff')) else ("utf-8-sig", "gb18030")):
         try:
             return raw.decode(enc)
         except UnicodeDecodeError:
@@ -155,40 +156,14 @@ def _decode_text(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def read_text_file(path: str) -> dict:
-    p = Path(_norm(path))
-    if not p.exists():
-        raise FileNotFoundError(str(p))
-    if p.is_dir():
-        raise IsADirectoryError(str(p))
-    raw = p.read_bytes()
-    text = _decode_text(raw)
-    st = p.stat()
-    return {
-        "path": str(p),
-        "name": p.name,
-        "dir": str(p.parent),
-        "content": text,
-        "mtime": st.st_mtime,
-        "size": st.st_size,
-    }
+def read_text_file(path: str, encoding=None) -> dict:
+    from .documents import read
+    return read(path, encoding)
 
 
 def write_text_file(path: str, content: str) -> dict:
-    p = Path(_norm(path))
-    p.parent.mkdir(parents=True, exist_ok=True)
-    # 保留原文件的行尾风格：若原文件以 CRLF 为主则继续使用 CRLF
-    data = content
-    if p.exists():
-        try:
-            old = p.read_bytes()
-            if old.count(b"\r\n") > old.count(b"\n") / 2 and "\r\n" not in data:
-                data = data.replace("\n", "\r\n")
-        except Exception:
-            pass
-    p.write_text(data, encoding="utf-8", newline="")
-    st = p.stat()
-    return {"path": str(p), "mtime": st.st_mtime, "size": st.st_size}
+    from .documents import save
+    return save(dict(path=path, content=content))
 
 
 def list_tree(dir_path: str) -> dict:
@@ -227,32 +202,28 @@ def list_markdown_files(root: str, limit: int = 5000) -> dict:
         raise FileNotFoundError(str(r))
     files = []
     truncated = False
-    for dirpath, dirnames, filenames in os.walk(r):
-        dirnames[:] = sorted(
-            d for d in dirnames
-            if not d.startswith(".") and d not in HIDDEN_NAMES
-        )
-        for name in filenames:
-            if os.path.splitext(name)[1].lower() not in MD_EXTS:
-                continue
-            p = Path(dirpath) / name
-            try:
-                st = p.stat()
-                rel = p.relative_to(r).as_posix()
-            except (OSError, ValueError):
-                continue
-            files.append({
-                "path": str(p),
-                "name": name,
-                "rel": rel,
-                "mtime": st.st_mtime,
-                "size": st.st_size,
-            })
-            if len(files) >= limit:
-                truncated = True
-                break
-        if truncated:
-            break
+    pending = [r]
+    while pending and not truncated:
+        folder = pending.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for e in entries:
+                    if e.name.startswith('.') or e.name in HIDDEN_NAMES or e.is_symlink():
+                        continue
+                    if e.is_dir(follow_symlinks=False):
+                        if not getattr(os.path, 'isjunction', lambda _: False)(e.path):
+                            pending.append(Path(e.path))
+                        continue
+                    if os.path.splitext(e.name)[1].lower() not in MD_EXTS:
+                        continue
+                    st = e.stat()
+                    files.append(dict(path=e.path, name=e.name, rel=Path(e.path).relative_to(r).as_posix(),
+                                      mtime=st.st_mtime, stamp=st.st_mtime_ns, size=st.st_size))
+                    if len(files) >= limit:
+                        truncated = True
+                        break
+        except OSError:
+            continue
     files.sort(key=lambda x: x["rel"].lower())
     return {"path": str(r), "files": files, "truncated": truncated}
 
@@ -271,6 +242,7 @@ def search_files(root: str, query: str, case_sensitive: bool = False, use_regex:
     except re.error as e:
         raise ValueError(f"正则表达式无效：{e}") from e
 
+    from .documents import indexed_text
     listing = list_markdown_files(str(r), limit=max_files)
     results = []
     scanned = 0
@@ -279,7 +251,7 @@ def search_files(root: str, query: str, case_sensitive: bool = False, use_regex:
         if info["size"] > max_file_size:
             continue
         try:
-            text = _decode_text(Path(info["path"]).read_bytes())
+            text = indexed_text(info)
         except OSError:
             continue
         scanned += 1
@@ -293,7 +265,7 @@ def search_files(root: str, query: str, case_sensitive: bool = False, use_regex:
                 "rel": info["rel"],
                 "line": lineno,
                 "column": m.start() + 1,
-                "text": line[:300],
+                "text": line[max(0, m.start()-90):m.start()+210],
                 "match": (m.group(0) or "")[:120],
             })
             if len(results) >= limit:
@@ -452,7 +424,8 @@ def build_export_html(html: str, title: str, theme: str = "light", code_theme: s
     content_theme = _read_css(f"themes/typora-{theme}.css")
     hljs = _read_css(f"vendor/vditor/dist/js/highlight.js/styles/{code_theme}.min.css")
     katex = _katex_css_inline()
-    body = _fix_export_images(html or "", doc_dir)
+    from .documents import embed_images
+    body = _fix_export_images(embed_images(html or "", doc_dir), doc_dir)
     extra = """
 html, body { margin: 0; padding: 0; background: #ffffff; }
 .typora-export { display: block; }

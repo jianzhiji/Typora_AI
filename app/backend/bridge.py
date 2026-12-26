@@ -85,6 +85,37 @@ class Bridge:
         return str(res)
 
     # ---------------- 窗口控制 ---------------- #
+    def set_title_theme(self, dark: bool) -> str:
+        """同步系统标题栏，保留原生缩放、贴靠和窗口按钮。"""
+        if sys.platform != "win32" or not self._window:
+            return ''
+        import ctypes
+        from ctypes import wintypes
+        try:
+            hwnd = wintypes.HWND(self._window.native.Handle.ToInt64())
+            dwm = ctypes.windll.dwmapi
+
+            def set_attr(key, value):
+                color = wintypes.DWORD(value)
+                return dwm.DwmSetWindowAttribute(hwnd, key, ctypes.byref(color), ctypes.sizeof(color))
+
+            if set_attr(20, int(dark)) != 0:
+                set_attr(19, int(dark))
+            # COLORREF 按 BGR 排列。支持自定义标题栏颜色的系统使用菜单栏同款颜色。
+            custom = set_attr(35, 0x1A1817 if dark else 0xF7F6F6) == 0
+            if custom:
+                set_attr(36, 0xE6E3E3 if dark else 0x28231F)
+            user = ctypes.windll.user32
+            if not custom:
+                # Windows 10 只有深浅两色，切换非客户区的绘制状态使新颜色立即生效。
+                active = int(user.GetForegroundWindow() == hwnd.value)
+                user.SendMessageW(hwnd, 0x86, 1-active, 0)  # WM_NCACTIVATE
+                user.SendMessageW(hwnd, 0x86, active, 0)
+            user.RedrawWindow(hwnd, None, None, 0x401)  # RDW_FRAME | RDW_INVALIDATE
+            return 'custom' if custom else ('classic' if active else 'classic-inactive')
+        except (AttributeError, OSError):
+            return ''
+
     def win_minimize(self) -> bool:
         try:
             self._window.minimize()

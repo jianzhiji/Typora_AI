@@ -12,12 +12,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import core
+from . import blog, core, documents
 
 
 class AppContext:
     def __init__(self) -> None:
         self.settings = core.Settings()
+        self.blog = blog.BlogUploader()
         self.token = secrets.token_urlsafe(24)
         self.doc_dir = ""  # 当前打开文档所在目录，用于解析 markdown 中的相对资源
         self._lock = threading.Lock()
@@ -62,7 +63,7 @@ def make_handler(ctx: AppContext):
             self.end_headers()
             try:
                 self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
 
         def _json(self, code: int, obj) -> None:
@@ -118,6 +119,8 @@ def make_handler(ctx: AppContext):
             try:
                 if path == "/api/ping":
                     return self._json(200, {"ok": True, "version": core.APP_VERSION, "token": ctx.token})
+                if path == "/api/session":
+                    return self._json(200, {"ok": True, **documents.session()})
                 if path == "/api/settings":
                     return self._json(200, {"ok": True, "settings": ctx.settings.get()})
                 if path == "/api/tree":
@@ -154,8 +157,9 @@ def make_handler(ctx: AppContext):
                     target = (query.get("path") or [""])[0]
                     if not target:
                         return self._error(400, "缺少 path")
-                    info = core.read_text_file(target)
-                    ctx.set_doc_dir(info["dir"])
+                    info = core.read_text_file(target, (query.get("encoding") or [None])[0])
+                    if not query.get("passive"):
+                        ctx.set_doc_dir(info["dir"])
                     return self._json(200, {"ok": True, **info})
                 if path == "/api/recent":
                     return self._json(200, {"ok": True, "recent": ctx.settings.get().get("recentFiles", [])})
@@ -208,6 +212,8 @@ def make_handler(ctx: AppContext):
             return self._json(200, {"ok": True, **info})
 
         def _api_post(self, path: str, data: dict) -> None:
+            if path in ('/api/blog/prepare', '/api/blog/send', '/api/blog/cancel'):
+                return self._json(200, {'ok': True, **ctx.blog.run(path.rsplit('/', 1)[-1], data)})
             if path == "/api/settings":
                 return self._json(200, {"ok": True, "settings": ctx.settings.update(data)})
             if path == "/api/docdir":
@@ -217,13 +223,21 @@ def make_handler(ctx: AppContext):
                 target = data.get("path") or ""
                 if not target:
                     return self._error(400, "缺少 path")
-                info = core.write_text_file(target, data.get("content", ""))
-                ctx.set_doc_dir(str(Path(info["path"]).parent))
+                info = documents.save(data)
                 return self._json(200, {"ok": True, **info})
+            if path == "/api/session":
+                documents.session(data)
+                return self._json(200, {"ok": True})
+            if path == "/api/history":
+                return self._json(200, documents.versions(Path(data["path"]), data.get("id"), data.get("content", "")))
+            if path == "/api/images":
+                doc = Path(data["path"])
+                return self._json(200, documents.images(doc, data["content"], data.get("folder"),
+                                                       doc if data.get("collect") else None))
             if path == "/api/create":
                 return self._json(200, {"ok": True, **core.create_entry(data.get("dir", ""), data.get("name", ""), bool(data.get("isDir")))})
             if path == "/api/rename":
-                return self._json(200, {"ok": True, **core.rename_entry(data.get("path", ""), data.get("newName", ""))})
+                return self._json(200, {"ok": True, **documents.rename(data.get("path", ""), data.get("newName", ""))})
             if path == "/api/delete":
                 return self._json(200, {"ok": True, **core.delete_entry(data.get("path", ""))})
             if path == "/api/recent/add":

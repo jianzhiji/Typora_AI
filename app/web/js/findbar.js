@@ -1,5 +1,6 @@
 // 查找 / 替换：支持区分大小写、全字匹配、正则表达式；即时渲染与源码模式共用一套匹配逻辑。
-import { toast } from './ui.js';
+import { toast, openModal } from './ui.js';
+import { scrollToOutlineItem } from './editor.js';
 
 const BLOCK_SELECTOR = 'p,li,h1,h2,h3,h4,h5,h6,pre,td,th,blockquote';
 const OPT_KEY = 'typoralite.findOptions';
@@ -305,10 +306,11 @@ export class FindBar {
         if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
         const parent = node.parentElement;
         if (!parent) return NodeFilter.FILTER_REJECT;
-        if (parent.closest('.vditor-ir__marker, .vditor-ir__marker--info, .vditor-copy, script, style')) {
+        if (parent.closest('[data-type="code-block"] > .vditor-ir__marker--pre > code')) return NodeFilter.FILTER_ACCEPT;
+        if (parent.closest('.vditor-ir__preview, .vditor-ir__marker, .vditor-ir__marker--info, .vditor-copy, script, style')) {
           return NodeFilter.FILTER_REJECT;
         }
-        if (isHidden(parent)) return NodeFilter.FILTER_REJECT;
+        if (!parent.closest('.chapter-hidden') && isHidden(parent)) return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
       },
     });
@@ -341,7 +343,7 @@ export class FindBar {
             startOffset: s.offset,
             endNode: e.node,
             endOffset: e.offset,
-            matchText: m[0],
+            matchText: m[0], segments:group.segments, start:m.index, end:m.index+m[0].length,
           });
         }
         if (m[0].length === 0) re.lastIndex++;
@@ -354,19 +356,14 @@ export class FindBar {
 
   selectMatch(m) {
     if (!m) return;
+    if (m.block?.closest('.chapter-hidden')) this.handlers.reveal?.();
     if (this.mode === 'sv') {
       const ta = this.vditor.vditor.sv.element;
       ta.focus();
       ta.setSelectionRange(m.start, m.end);
       const line = ta.value.slice(0, m.start).split('\n').length - 1;
-      const lh = parseFloat(getComputedStyle(ta).lineHeight) || 24;
-      const container = ta.closest('.vditor-content');
-      if (container) {
-        const top = line * lh;
-        if (top < container.scrollTop + 40 || top > container.scrollTop + container.clientHeight - 80) {
-          container.scrollTop = Math.max(0, top - container.clientHeight / 2);
-        }
-      }
+      scrollToOutlineItem(this.vditor,{line});
+      ta.setSelectionRange(m.start,m.end);
       return;
     }
     try {
@@ -377,7 +374,8 @@ export class FindBar {
       const sel = window.getSelection();
       sel.removeAllRanges();
       sel.addRange(range);
-      m.block.scrollIntoView({ block: 'center', inline: 'nearest' });
+      const target = m.block.closest('[data-type="code-block"]') || m.block;
+      target.scrollIntoView({ block: 'center', inline: 'nearest' });
     } catch (e) {
       /* ignore */
     }
@@ -416,7 +414,7 @@ export class FindBar {
   replaceOne() {
     const q = this.input.value;
     if (!q) return;
-    if (!this.matches) this.refreshMatches(false);
+    this.refreshMatches(false);
     if (!this.matches.length) {
       this.findNext(1);
       return;
@@ -431,6 +429,7 @@ export class FindBar {
       ta.setRangeText(repl, m.start, m.end, 'end');
       ta.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: repl }));
     } else {
+      if (m.block.closest('[data-type="code-block"]')) return this.replaceVisible([m]);
       this.selectMatch(m);
       let ok = false;
       try {
@@ -480,22 +479,42 @@ export class FindBar {
       return;
     }
 
-    const md = this.getValue() || '';
-    const total = countMatches(re, md);
-    if (!total) {
-      toast('没有可替换的内容');
-      return;
-    }
-    const out = this.options.regex ? md.replace(re, repl) : md.replace(re, () => repl);
-    try {
-      this.vditor.setValue(out, true);
-    } catch (e) {
-      toast('替换失败');
-      return;
-    }
-    this.matches = null;
     this.refreshMatches(true);
-    if (this.handlers.onAfterReplaceAll) this.handlers.onAfterReplaceAll();
-    toast(`已替换 ${total} 处`);
+    const matches = this.matches;
+    if (!matches.length) return toast('没有可替换的内容');
+    const before = this.getValue();
+    const preview = document.createElement('pre');
+    preview.className = 'version-preview';
+    preview.textContent = matches.slice(0,10).map(m=>m.matchText+' → '+this.replacementFor(m)).join('\n');
+    openModal({title:'替换 '+matches.length+' 处匹配 · 保留链接地址和图片路径',body:preview,footer:[
+      {label:'取消'}, {label:'确认替换',className:'primary',onClick:()=>{
+        if (this.getValue() !== before) return toast('文档已变更，请重新查找');
+        this.replaceVisible(matches);
+      }}
+    ]});
+  }
+
+  replaceVisible(matches) {
+    // 在副本上逆序修改文本，保留跨行内样式的标记和链接目标。
+    const root = this.vditor.vditor.ir.element;
+    const copy = root.cloneNode(true);
+    const a = document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
+    const b = document.createTreeWalker(copy,NodeFilter.SHOW_TEXT);
+    const nodes = new Map();
+    while (a.nextNode()) nodes.set(a.currentNode,b.nextNode());
+    for (const m of matches.slice().reverse()) {
+      if (!nodes.has(m.startNode)) return toast('内容已更新，请重新查找');
+      const repl = this.replacementFor(m);
+      for (const seg of m.segments) {
+        if (seg.end<=m.start || seg.start>=m.end) continue;
+        nodes.get(seg.node).replaceData(Math.max(0,m.start-seg.start),
+          Math.min(m.end,seg.end)-Math.max(m.start,seg.start),seg.node===m.startNode?repl:'');
+      }
+      if (m.start===m.end) nodes.get(m.startNode).insertData(m.startOffset,repl);
+    }
+    const md = this.vditor.vditor.lute.VditorIRDOM2Md(copy.innerHTML);
+    this.handlers.applyText(md);
+    this.refreshMatches(true);
+    toast('已替换 '+matches.length+' 处，可按 Ctrl+Z 撤销');
   }
 }

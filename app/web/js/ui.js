@@ -54,12 +54,18 @@ export function openModal({ title = '', body = '', footer = [], width = 520, onC
   function close(result) {
     if (closed) return;
     closed = true;
-    root.classList.remove('open');
-    root.innerHTML = '';
+    if (modal.parentElement === root) {
+      root.classList.remove('open');
+      root.innerHTML = '';
+    }
     document.removeEventListener('keydown', onKey, true);
     onClose && onClose(result);
   }
   function onKey(e) {
+    if (!modal.isConnected) {
+      document.removeEventListener('keydown', onKey, true);
+      return;
+    }
     if (e.key === 'Escape') {
       e.stopPropagation();
       close();

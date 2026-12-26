@@ -75,7 +75,7 @@ export function createEditor(host, handlers = {}) {
       link: {
         click: (el) => handlers.onLinkClick && handlers.onLinkClick(el),
       },
-      image: { isPreview: true },
+      image: { isPreview: false },
       input: handlers.onInput,
       // Vditor 会为 focus / blur 回调序列化全文，未使用时必须保持为空。
       focus: handlers.onFocus,
@@ -136,6 +136,25 @@ export function setWidth(vditor, px) {
   }
 }
 
+export function sourceHeadings(lines) {
+  const out = [];
+  let fence = null;
+  lines.forEach((line,i)=>{
+    if (fence) {
+      if (fence.test(line)) fence = null;
+      return;
+    }
+    const f = /^ {0,3}(\x60{3,}|~{3,})/.exec(line);
+    if (f) {
+      fence = new RegExp('^ {0,3}'+f[1][0]+'{'+f[1].length+',}\\s*$');
+      return;
+    }
+    const m = /^ {0,3}(#{1,6})\s+(.+?)\s*$/.exec(line);
+    if (m) out.push({level:m[1].length,text:m[2].replace(/\s+#+$/,''),line:i});
+  });
+  return out;
+}
+
 export function extractOutline(vditor) {
   const list = [];
   try {
@@ -143,14 +162,7 @@ export function extractOutline(vditor) {
     if (mode === 'sv') {
       const md = vditor.vditor.sv.element.value;
       const lines = md.split('\n');
-      let inFence = false;
-      lines.forEach((line, i) => {
-        if (/^\s*(```|~~~)/.test(line)) inFence = !inFence;
-        if (inFence) return;
-        const m = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
-        if (m) list.push({ level: m[1].length, text: m[2], line: i });
-      });
-      return list;
+      return sourceHeadings(lines);
     }
     const root = vditor.vditor.ir.element;
     if (!root) return list;

@@ -61,9 +61,7 @@ export class FileTree {
 
   refresh() {
     if (!this.root) return;
-    this.cache.clear();
-    this.loading.clear();
-    this.loadDir(this.root);
+    for (const path of this.expanded) this.refreshDir(path);
   }
 
   refreshDir(dir) {
@@ -360,10 +358,11 @@ export class FileTree {
     });
     if (!newName || newName === node.name) return;
     try {
+      if (this.h.beforeRename && !await this.h.beforeRename(node.path)) return;
       const res = await apiPost('/api/rename', { path: node.path, newName });
       const parent = this.parentOf(node.path);
       this.refreshDir(parent);
-      this.h.onFileRenamed && this.h.onFileRenamed(node.path, res.path, node.isDir);
+      await this.h.onFileRenamed?.(node.path, res.path, node.isDir);
     } catch (e) {
       toast(e.message || '重命名失败');
     }
@@ -454,6 +453,7 @@ export class SearchPanel {
   setRoot(root) {
     const next = root || '';
     if (next === this.root) return;
+    this.seq++;
     this.root = next;
     this.results = [];
     this.list.innerHTML = '';
@@ -472,6 +472,7 @@ export class SearchPanel {
   }
 
   schedule() {
+    this.seq++;
     clearTimeout(this.timer);
     this.timer = setTimeout(() => this.run(), 220);
   }
@@ -505,9 +506,10 @@ export class SearchPanel {
       this.setStatus(
         total
           ? `共 ${total} 个结果${res.truncated ? '（仅显示前 300 条）' : ''}`
-          : '无匹配',
+          : '无匹配'+(res.truncated?'（已达扫描上限）':''),
         !total
       );
+      if (res.totalFiles > res.files && !res.truncated) this.status.textContent += ' · 跳过 '+(res.totalFiles-res.files)+' 个大文件或不可读文件';
     } catch (e) {
       if (seq !== this.seq) return;
       this.results = [];
@@ -549,7 +551,7 @@ export class SearchPanel {
         text.innerHTML = highlightSnippet(r.text || '', r.match || '');
         hit.append(line, text);
         hit.addEventListener('click', () => {
-          this.h.onOpenResult && this.h.onOpenResult(r.path, r.line, this.input.value.trim(), { ...this.options });
+          this.h.onOpenResult && this.h.onOpenResult(r.path, r.line, r.match || query, { ...this.options, regex:false, column:r.column });
         });
         this.list.appendChild(hit);
       }
@@ -745,51 +747,107 @@ export class QuickOpen {
 
 /* ------------------------------ 大纲 ------------------------------ */
 export class OutlineView {
-  constructor(container, onSelect) {
+  constructor(container, onSelect, action) {
     this.el = container;
     this.onSelect = onSelect;
+    this.action = action;
     this.items = [];
     this.activeIndex = -1;
+    this.closed = new Set();
+    container.innerHTML = '<div class="outline-tools"><input class="field-input" placeholder="搜索标题…" aria-label="搜索标题"><div><button>展开</button><button>折叠</button><button>生成目录</button></div></div><div class="outline-list"></div>';
+    this.input = container.querySelector('input');
+    this.list = container.lastChild;
+    this.input.oninput = () => this.render();
+    const [expand,collapse,toc] = container.querySelectorAll('button');
+    expand.onclick = () => { this.closed.clear(); this.render(); };
+    collapse.onclick = () => { this.closed = new Set(this.items.map((_,i)=>i)); this.render(); };
+    toc.onclick = () => action('toc');
+    this.input.onkeydown = e => {
+      if (e.key === 'Enter') this.list.querySelector('.outline-item')?.click();
+      if (e.key === 'Escape') {this.input.value=''; this.render();}
+    };
   }
 
-  setItems(items) {
-    // 即使标题文字不变，编辑器也可能已替换节点或移动源码行。
-    const same = this.items.length === items.length && items.every((it, i) =>
-      it.level === this.items[i].level && it.text === this.items[i].text);
+  setItems(items, id) {
+    const same = this.id === id && this.items.length === items.length &&
+      items.every((it,i)=>it.level === this.items[i].level && it.text === this.items[i].text);
+    if (this.id !== id) {
+      this.id = id;
+      this.closed.clear();
+      this.input.value = '';
+      this.activeIndex = -1;
+    }
     this.items = items;
-    if (same && this.el.firstElementChild) return;
-    this.activeIndex = -1;
-    this.render();
+    if (!same) this.render();
   }
 
   setActive(index) {
     if (index === this.activeIndex) return;
-    const rows = this.el.firstElementChild.children;
-    rows[this.activeIndex]?.classList.remove('active');
-    rows[index]?.classList.add('active');
     this.activeIndex = index;
+    this.list.querySelector('.active')?.classList.remove('active');
+    const row = this.rows?.get(index);
+    if (!row) return;
+    row.classList.add('active');
+    if (!this.input.matches(':focus') && !this.el.matches(':hover')) {
+      const y = row.getBoundingClientRect().top - this.el.getBoundingClientRect().top;
+      if (y < 78 || y > this.el.clientHeight-30) this.el.scrollTop += y - this.el.clientHeight/2;
+    }
   }
 
   render() {
-    if (!this.items.length) {
-      this.el.innerHTML = `<div class="sidebar-empty">当前文档没有标题<br><span style="font-size:12px;opacity:.8">使用 # 一级标题、## 二级标题…</span></div>`;
-      return;
-    }
-    const wrap = document.createElement('div');
-    wrap.className = 'outline-list';
-    this.items.forEach((it, i) => {
+    this.list.replaceChildren();
+    this.rows = new Map();
+    const q = this.input.value.trim().toLowerCase();
+    let hidden = 7;
+    this.items.forEach((it,i)=>{
+      if (q ? !it.text.toLowerCase().includes(q) : it.level > hidden) return;
+      const nested = this.items[i+1]?.level > it.level;
+      hidden = nested && this.closed.has(i) ? it.level : 7;
+      const row = document.createElement('div');
+      row.className = 'outline-row';
+      row.style.paddingLeft = ((it.level-1)*12)+'px';
+      const arrow = document.createElement('button');
+      arrow.textContent = nested && !q ? (this.closed.has(i)?'▸':'▾') : '';
+      arrow.disabled = !arrow.textContent;
+      arrow.title = '折叠或展开子标题';
+      arrow.onclick = () => {
+        if (this.closed.has(i)) this.closed.delete(i); else this.closed.add(i);
+        this.render();
+      };
       const btn = document.createElement('button');
-      btn.className = 'outline-item';
+      btn.className = 'outline-item'+(i===this.activeIndex?' active':'');
       btn.dataset.level = String(it.level);
-      btn.textContent = it.text;
-      btn.title = it.text;
-      btn.addEventListener('click', () => {
-        this.setActive(i);
-        this.onSelect && this.onSelect(this.items[i], i);
-      });
-      wrap.appendChild(btn);
+      btn.textContent = btn.title = it.text;
+      btn.onclick = () => {this.setActive(i); this.onSelect(this.items[i],i);};
+      btn.oncontextmenu = e=>{
+        e.preventDefault(); e.stopPropagation();
+        showContextMenu(e.clientX,e.clientY,[
+          {label:'折叠 / 展开正文',action:()=>this.action('fold',i)},
+          {type:'sep'},
+          ...[1,2,3,4,5,6].map(level=>({label:level+' 级标题',type:'check',checked:level===it.level,
+            action:()=>this.action('level',i,level)}))
+        ]);
+      };
+      row.draggable = !q;
+      row.ondragstart = e=>e.dataTransfer.setData('application/x-section',String(i));
+      row.ondragover = e=>{
+        if (!e.dataTransfer.types.includes('application/x-section')) return;
+        e.preventDefault();
+        row.classList.toggle('before',i<this.dragIndex);
+        row.classList.add('drop');
+      };
+      row.addEventListener('dragstart',()=>this.dragIndex=i);
+      row.ondragleave = ()=>row.classList.remove('drop');
+      row.ondrop = e=>{
+        e.preventDefault();
+        row.classList.remove('drop');
+        const source = e.dataTransfer.getData('application/x-section');
+        if (source !== '') { this.closed.clear(); this.action('move',Number(source),i); }
+      };
+      this.rows.set(i,btn);
+      row.append(arrow,btn);
+      this.list.append(row);
     });
-    this.el.innerHTML = '';
-    this.el.appendChild(wrap);
+    if (!this.rows.size) this.list.innerHTML = '<div class="sidebar-empty">'+(q?'没有匹配标题':'当前文档没有标题')+'</div>';
   }
 }

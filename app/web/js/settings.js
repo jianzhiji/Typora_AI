@@ -171,6 +171,8 @@ export function openSettingsDialog(ctx) {
 
 const SHORTCUTS = [
   ['新建标签页', 'Ctrl + N'],
+  ['重新打开关闭的标签页', 'Ctrl + Shift + T'],
+  ['跳转到双向链接', 'Ctrl + 单击 [[文档名]]'],
   ['打开文件', 'Ctrl + O'],
   ['打开文件夹', 'Ctrl + Shift + O'],
   ['快速打开', 'Ctrl + P'],

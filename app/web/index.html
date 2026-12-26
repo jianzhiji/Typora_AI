@@ -54,8 +54,13 @@
       <svg class="brand-logo"><use href="#i-logo"/></svg>
     </div>
     <nav id="menu-root" aria-label="主菜单"></nav>
+    <button id="btn-blog" type="button" title="上传当前文档到博客园">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></svg>
+      <span>上传博客</span>
+    </button>
     <div class="menubar-spacer"></div>
     <div class="menubar-actions">
+      <button class="icon-btn" id="btn-split" title="左右分屏编辑" aria-label="左右分屏编辑"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg></button>
       <button class="icon-btn" id="btn-sidebar" title="切换侧边栏 (Ctrl+Shift+L)"><svg><use href="#i-sidebar"/></svg></button>
       <button class="icon-btn" id="btn-theme" title="切换主题"><svg><use href="#i-moon"/></svg></button>
       <button class="icon-btn" id="btn-settings" title="设置 (Ctrl+,)"><svg><use href="#i-settings"/></svg></button>
@@ -108,6 +113,11 @@
       </div>
       <div id="drop-overlay" class="hidden"><div class="drop-hint">松开以打开文件</div></div>
     </section>
+    <section id="split-pane" class="hidden">
+      <div><strong id="split-title"></strong><button id="split-swap" class="btn">交换</button>
+        <button id="split-save" class="btn">保存</button><button id="split-close" class="btn">关闭分屏</button></div>
+      <textarea spellcheck="false" id="split-text" aria-label="右侧 Markdown 编辑器"></textarea>
+    </section>
   </main>
 
   <footer id="statusbar">
@@ -115,6 +125,7 @@
       <button id="status-path" class="status-path" title="在资源管理器中显示"></button>
     </div>
     <div class="status-right">
+      <button id="status-encoding" class="status-item clickable" title="重新打开或转换文件编码"></button>
       <span id="status-save" class="status-item"></span>
       <span id="status-words" class="status-item"></span>
       <span id="status-mode" class="status-item clickable" title="切换编辑模式 (Ctrl+/)"></span>
