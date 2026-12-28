@@ -2,7 +2,7 @@
 import { apiGet, apiPost, apiUpload, bridge, waitForBridge } from './api.js';
 import { createMenuBar, openModal, promptDialog, toast, icon, showContextMenu } from './ui.js';
 import * as Editor from './editor.js';
-import {setupExtras, sheetMarkdown} from './extras.js';
+import {setupExtras, sheetMarkdown, previewInlineImage} from './extras.js';
 import {setupBlog} from './blog.js';
 import { FileTree, OutlineView, SearchPanel, QuickOpen } from './sidebar.js';
 import { FindBar } from './findbar.js';
@@ -52,6 +52,7 @@ let outlineTimer = null;
 let sessionDeadline = null;
 let statsTimer = null;
 let sessionTimer = null;
+let positionTimer = null;
 let restoringSession = false;
 let lastTitle = '';
 let lastThemeKey = '';
@@ -236,13 +237,15 @@ function restorePosition(tab) {
   el.scrollLeft = view.left || 0;
 }
 
-function sessionSnapshot() {
-  if (activeTab()) rememberPosition(activeTab());
+function sessionSnapshot(positionOnly = false) {
+  const current = activeTab();
+  if (current) rememberPosition(current);
   const tabs = state.tabs.filter(t => !droppingDrafts || t.path).map(t => {
     const item = {path:t.path, name:t.name, view:t.view, pinned:t.pinned, folded:t.folded, encoding:t.encoding,
       sideTop:t===rightTab?rightEditor().scrollTop:t.sideTop};
     if (!droppingDrafts && (t.dirty || !t.path)) {
-      item.content = t === activeTab() && t.dirty ? getEditorMarkdown() : t.content;
+      const needSync = t === current && t.dirty && (!positionOnly || t.pendingInput);
+      item.content = needSync ? getEditorMarkdown() : t.content;
       item.rev = t.rev;
     }
     return item;
@@ -253,18 +256,28 @@ function sessionSnapshot() {
 
 function scheduleSessionSave() {
   if (!state.ready || restoringSession || droppingDrafts) return;
+  clearTimeout(positionTimer);
+  positionTimer = null;
   clearTimeout(sessionTimer);
   sessionTimer = setTimeout(flushSessionSave, 700);
   if (!sessionDeadline) sessionDeadline = setTimeout(flushSessionSave, 5000);
 }
 
-function flushSessionSave() {
+// 单纯阅读时合并滚动与光标事件，不推迟已经排队的草稿备份。
+function schedulePositionSave() {
+  if (!state.ready || restoringSession || droppingDrafts || sessionTimer || positionTimer) return;
+  positionTimer = setTimeout(()=>flushSessionSave(true), 4000);
+}
+
+function flushSessionSave(positionOnly = false) {
   if (!state.ready || restoringSession) return Promise.resolve();
+  clearTimeout(positionTimer);
   clearTimeout(sessionTimer);
   clearTimeout(sessionDeadline);
+  sessionTimer = positionTimer = null;
   sessionDeadline = null;
   try {
-    const snap = sessionSnapshot();
+    const snap = sessionSnapshot(positionOnly);
     sessionQueue = sessionQueue.then(() => apiPost('/api/session',snap))
       .catch(e => toast('草稿备份失败：'+e.message));
   } catch (e) { toast(e.message); }
@@ -301,7 +314,7 @@ function toggleSplit() {
 }
 
 function setupSplit() {
-  rightEditor().onscroll = scheduleSessionSave;
+  rightEditor().onscroll = schedulePositionSave;
   $('#btn-split').onclick = toggleSplit;
   $('#status-encoding').onclick = encodingDialog;
   $('#tab-new').oncontextmenu = e=>{
@@ -465,6 +478,7 @@ function syncCurrentTab() {
   if (!tab || !vditor || !state.ready) return;
   rememberPosition(tab);
   if (tab.dirty) tab.content = getEditorMarkdown();
+  tab.pendingInput = false;
   scheduleAutoSave(tab);
 }
 
@@ -476,7 +490,7 @@ function loadTabToEditor(tab) {
   state.suppressInput = true;
   try {
     if (Editor.currentMode(vditor) === 'sv') Editor.switchMode(vditor, 'ir');
-    vditor.setValue(tab.content || '', true);
+    Editor.loadDocument(vditor,tab);
   } catch (e) {
     console.error('loadTabToEditor', e);
   } finally {
@@ -547,6 +561,7 @@ async function closeTab(id) {
   }
   clearTimeout(tab.saveTimer);
   if (tab === rightTab) splitWith(null);
+  Editor.forgetDocument(tab.id);
   if (tab.path || tab.content) {
     closedTabs.push(tab);
     if (closedTabs.length > 15) closedTabs.shift();
@@ -697,7 +712,9 @@ async function writeDocument(tab, opts) {
     if (tab === activeTab()) { fileTree.setActive(path); updateDocDir(); }
     if (state.workspace && isUnder(state.workspace,path)) fileTree.refresh();
   }
-  scheduleSessionSave();
+  // 手动保存后立即清理旧草稿，避免快速重新打开时旧的图片尺寸覆盖已保存的版本。
+  if (opts.auto) scheduleSessionSave();
+  else await flushSessionSave();
   updateStatus();
   if (!opts.silent) toast('已保存：'+tab.name);
   return !tab.dirty;
@@ -772,6 +789,7 @@ function markPendingInput() {
   const tab = activeTab();
   if (!tab || state.suppressInput || !state.ready) return;
   tab.recovered = false;
+  tab.pendingInput = true;
   tab.editVersion++;
   clearTimeout(tab.saveTimer);
   scheduleSessionSave();
@@ -783,6 +801,7 @@ function handleInput(value) {
   const tab = activeTab();
   if (!tab) return;
   tab.content = restoreImagePaths(value);
+  tab.pendingInput = false;
   if (tab.batch?.after !== tab.content) tab.batch = null;
   scheduleSessionSave();
   setTabDirty(tab, tab.content !== tab.saved);
@@ -818,6 +837,7 @@ function foldDocument(toggle, all) {
     } else node.classList.toggle('chapter-hidden',level<7);
   }
   tab.folded = Array.from(folded);
+  if (outlineView) outlineView.visibleItems = null;
   if (toggle != null || all !== undefined) scheduleSessionSave();
 }
 
@@ -926,7 +946,9 @@ function scheduleAutoSave(tab = activeTab()) {
 
 function syncOutlineActive() {
   if (!vditor || !outlineView || !outlineVisible()) return;
-  const items = activeTab()?.folded.length ? outlineView.items.filter(h=>!h.el?.classList.contains('chapter-hidden')) : outlineView.items;
+  const items = activeTab()?.folded.length
+    ? (outlineView.visibleItems ??= outlineView.items.filter(h=>!h.el?.classList.contains('chapter-hidden')))
+    : outlineView.items;
   if (!items.length || !items[0].el) return;
   const content = $('.vditor-content');
   if (!content) return;
@@ -940,7 +962,7 @@ function syncOutlineActive() {
     if (el.getBoundingClientRect().top <= top) lo = mid + 1;
     else hi = mid;
   }
-  outlineView.setActive(outlineView.items===items ? Math.max(0,lo-1) : outlineView.items.indexOf(items[Math.max(0,lo-1)]));
+  outlineView.setActive(items[Math.max(0,lo-1)].index);
 }
 
 /* ------------------------------ 上传 / 链接 ------------------------------ */
@@ -1467,11 +1489,13 @@ function insertTableDialog() {
 }
 
 const codeInfoSelector = '.vditor-ir__node[data-type="code-block"] > .vditor-ir__marker--info';
-const decorationSelector = 'img[src], ' + codeInfoSelector;
+const decorationSelector = 'img[src], [data-type="html-inline"] > code, ' + codeInfoSelector;
 
 function decorateElement(el) {
   if (el.tagName === 'IMG') {
     fixImageSource(el);
+  } else if (el.tagName === 'CODE') {
+    previewInlineImage(el);
   } else {
     const t = (el.textContent || '').replace(/\u200b/g, '').trim();
     el.classList.toggle('code-lang-empty', !t);
@@ -1822,44 +1846,129 @@ function headingItems(target) {
   });
 }
 
+function insertSequenceDialog() {
+  rememberEditorSelection();
+  const tab = activeTab();
+  const form = document.createElement('form');
+  form.className = 'sequence-form';
+  form.innerHTML = [
+    '<label>起始值<input class="field-input" name="first" type="number" required value="1" min="-999999" max="999999"></label>',
+    '<label>步长<input class="field-input" name="step" type="number" required value="1" min="-999999" max="999999"></label>',
+    '<label>数量<input class="field-input" name="count" type="number" required value="5" min="1" max="1000"></label>',
+    '<label>编号格式<select class="field-input" name="format"><option>1、</option><option>（1）</option><option>1</option><option>01</option><option>001</option></select></label>',
+    '<label>分隔方式<select class="field-input" name="separator"><option>每项一段</option><option>逗号</option><option>空格</option></select></label>',
+    '<output></output>',
+  ].join('');
+  const {first,step,count,format,separator} = form.elements;
+  if (selectedCodeBlock() || window.getSelection()?.anchorNode?.parentElement?.closest('td,th')) {
+    separator.selectedIndex = 1;
+  }
+  const numbers = size => Array.from({length:size},(_,i)=>{
+    const n = first.valueAsNumber + step.valueAsNumber*i;
+    if (format.value==='1、') return n+'、';
+    if (format.value==='（1）') return '（'+n+'）';
+    return (n<0?'-':'')+String(Math.abs(n)).padStart(format.value.length,'0');
+  });
+  const delimiter = () => ['\n\n',', ',' '][separator.selectedIndex];
+  const preview = form.querySelector('output');
+  const refresh = () => {
+    step.setCustomValidity(step.valueAsNumber===0 ? '步长不能为 0' : '');
+    preview.textContent = form.checkValidity()
+      ? numbers(Math.min(count.valueAsNumber,5)).join(delimiter().replace('\n\n','\n'))+
+          (count.valueAsNumber>5 ? ' …' : '')
+      : '请填写有效整数，数量为 1–1000，步长不能为 0';
+  };
+  form.oninput = refresh;
+  refresh();
+  const submit = () => {
+    if (!form.reportValidity()) return false;
+    if (tab!==activeTab() || !restoreEditorSelection()) {
+      toast('插入位置已变化，请重新选择');
+      return false;
+    }
+    let text = numbers(count.valueAsNumber).join(delimiter());
+    if (separator.selectedIndex===0) {
+      // 独立编号按段落插入，避免把首尾编号与原来的文字拼在一起。
+      if (Editor.currentMode(vditor)==='sv') {
+        const ta=vditor.vditor.sv.element;
+        if (ta.value[ta.selectionStart-1]?.trim()) text='\n\n'+text;
+        if (ta.value[ta.selectionEnd]?.trim()) text+='\n\n';
+      } else {
+        const range=window.getSelection().getRangeAt(0);
+        const sideHasText=(node,before)=>{
+          const el=node.nodeType===Node.ELEMENT_NODE ? node : node.parentElement;
+          const block=el.closest('p,h1,h2,h3,h4,h5,h6,li');
+          if (!block) return false;
+          const part=range.cloneRange();
+          part.collapse(before);
+          if (before) part.setStart(block,0);
+          else part.setEnd(block,block.childNodes.length);
+          return part.toString().trim();
+        };
+        if (sideHasText(range.startContainer,true)) text='\n\n'+text;
+        if (sideHasText(range.endContainer,false)) text+='\n\n';
+      }
+    }
+    insertSnippet(text);
+  };
+  const modal = openModal({title:'插入序列',width:420,body:form,footer:[
+    {label:'取消'}, {label:'插入',className:'primary',onClick:submit},
+  ]});
+  form.onkeydown = e=>{
+    if (e.key==='Enter' && !e.isComposing && e.target.tagName==='INPUT') {
+      e.preventDefault();
+      if (submit()!==false) modal.close();
+    }
+  };
+  first.focus();
+  first.select();
+}
+
 function showEditorContextMenu(x, y, target, tableInfo = null) {
+  // 保留多段选区。右键单击空白处时，将命令定位到实际命中的那一段。
+  const sel = window.getSelection();
+  if (target && sel.isCollapsed && !target.contains(sel.anchorNode)) {
+    const range = document.caretRangeFromPoint?.(x,y);
+    if (range && target.contains(range.startContainer)) sel.collapse(range.startContainer,range.startOffset);
+    else sel.collapse(target,0);
+  }
   const hasSel = !!getSelectedText();
+  const formats = [
+    { label: '加粗', accel: 'Ctrl+B', action: () => toolbarClick('bold') },
+    { label: '斜体', accel: 'Ctrl+I', action: () => toolbarClick('italic') },
+    { label: '删除线', action: () => toolbarClick('strike') },
+    { label: '行内代码', accel: 'Ctrl+Shift+`', action: () => toolbarClick('inline-code') },
+  ];
   showContextMenu(x, y, [
     { label: '剪切', accel: 'Ctrl+X', enabled: hasSel, action: cutSelection },
     { label: '复制', accel: 'Ctrl+C', enabled: hasSel, action: copySelection },
     { label: '粘贴', accel: 'Ctrl+V', action: pasteFromClipboard },
     { type: 'sep' },
     ...headingItems(target),
-    {
-      type: 'submenu',
-      label: '其他段落格式',
-      items: () => [
-        { label: '引用', accel: 'Ctrl+Shift+Q', action: () => toolbarClick('quote') },
-        { label: '无序列表', action: () => toolbarClick('list') },
-        { label: '有序列表', action: () => toolbarClick('ordered-list') },
-        { label: '任务列表', action: () => toolbarClick('check') },
-        { type: 'sep' },
-        { label: '代码块', accel: 'Ctrl+Shift+K', action: () => insertCodeBlock() },
-        { label: '数学公式块', action: () => insertSnippet('$$\n\n$$') },
-        { label: '表格', action: () => insertTableDialog() },
-        { label: '分割线', action: () => toolbarClick('line') },
-      ],
-    },
+    { type: 'sep' },
+    { label: '有序列表', accel:'1. 2. 3.', action: () => toolbarClick('ordered-list') },
+    { label: '无序列表', accel:'•  •  •', action: () => toolbarClick('list') },
+    { label: '任务列表', accel:'☐', action: () => toolbarClick('check') },
+    { label: '插入序列…', action: insertSequenceDialog },
+    { label: '引用', accel: 'Ctrl+Shift+Q', action: () => toolbarClick('quote') },
     ...(tableInfo ? [{ type: 'submenu', label: '表格', items: () => tableContextMenuItems(tableInfo) }] : []),
     { type: 'sep' },
-    { label: '加粗', accel: 'Ctrl+B', action: () => toolbarClick('bold') },
-    { label: '斜体', accel: 'Ctrl+I', action: () => toolbarClick('italic') },
-    { label: '删除线', action: () => toolbarClick('strike') },
-    { label: '行内代码', accel: 'Ctrl+Shift+`', action: () => toolbarClick('inline-code') },
+    ...(innerHeight<710 ? [{type:'submenu',label:'文字格式',items:formats}] : formats),
     { type: 'sep' },
     { label: '插入链接', accel: 'Ctrl+K', action: () => toolbarClick('link') },
     { label: '插入图片', action: () => toolbarClick('upload') },
     { label: '插入表格', action: () => insertTableDialog() },
     { label: '插入代码块', accel: 'Ctrl+Shift+K', action: insertCodeBlock },
+    { type:'submenu', label:'更多插入', items:[
+      { label:'日期', action:()=>insertSnippet(new Date().toLocaleDateString('sv-SE')) },
+      { label:'时间', action:()=>insertSnippet(new Date().toTimeString().slice(0,8)) },
+      { label:'分割线', action:()=>toolbarClick('line') },
+      { label:'数学公式块', action:()=>insertSnippet('$$\n\n$$') },
+      { label:'生成可点击目录', action:()=>chapterAction('toc') },
+    ]},
     { type: 'sep' },
     { label: '查找', accel: 'Ctrl+F', action: () => findBar.open(false) },
     { label: '替换', accel: 'Ctrl+H', action: () => findBar.open(true) },
-    { type: 'sep' },
     { label: '全选', accel: 'Ctrl+A', action: selectAllEditor },
   ]);
 }
@@ -2179,6 +2288,7 @@ function renderMenus() {
         { label: '无序列表', action: () => toolbarClick('list') },
         { label: '有序列表', action: () => toolbarClick('ordered-list') },
         { label: '任务列表', action: () => toolbarClick('check') },
+        { label: '插入序列…', action: insertSequenceDialog },
         { type: 'sep' },
         { label: '代码块', accel: 'Ctrl+Shift+K', action: () => insertCodeBlock() },
         { label: '数学公式块', action: () => insertSnippet('$$\n\n$$') },
@@ -2522,7 +2632,7 @@ function bindChromeEvents() {
   // 选中文字变化（专注模式 / 记住插入位置）
   document.addEventListener('selectionchange', () => {
     rememberEditorSelection();
-    scheduleSessionSave();
+    schedulePositionSave();
     if (state.focusMode) updateFocusBlock();
   });
 
@@ -2586,7 +2696,7 @@ function bindScrollSpy() {
   content.addEventListener(
     'scroll',
     () => {
-      scheduleSessionSave();
+      schedulePositionSave();
       if (scrollThrottle || !outlineVisible()) return;
       scrollThrottle = setTimeout(() => {
         scrollThrottle = 0;
@@ -2602,22 +2712,43 @@ function escapeHtml(s) {
 }
 
 /* ------------------------------ 初始化 ------------------------------ */
+async function readSessionFiles(sessionRequest, startupRequest) {
+  const [session, startup] = await Promise.all([sessionRequest, startupRequest]);
+  const startupFiles = startup?.startupFiles || [];
+  const openParam = new URLSearchParams(location.search).get('open');
+  if (openParam) startupFiles.push(openParam);
+  if (session.error) toast('恢复上次会话失败：'+session.error.message);
+  const saved = session.sessionTabs ? session : state.settings;
+  const items = Array.isArray(saved.sessionTabs) ? saved.sessionTabs : [];
+  const dataByIndex = new Array(items.length);
+  let next = 0;
+  // 启动期间限制同时读盘的数量，按原始下标恢复标签和分屏。
+  async function readNext() {
+    while (next < items.length) {
+      const index = next++;
+      const item = items[index];
+      if (!item?.path || (startupFiles.length && !item.pinned && typeof item.content!=='string')) continue;
+      dataByIndex[index] = await apiGet('/api/read',{path:item.path,passive:1}).catch(()=>null);
+    }
+  }
+  await Promise.all(Array.from({length:Math.min(4,items.length)},readNext));
+  return {startupFiles,saved,items,dataByIndex};
+}
+
 async function init() {
   await waitForBridge();
 
-  try {
-    const sres = await apiGet('/api/settings');
-    state.settings = sres.settings;
-  } catch (e) {
-    state.settings = {};
-  }
-  try {
-    const info = await apiGet('/api/info');
-    state.version = info.version || '1.0.0';
-    state.dataDir = info.dataDir || '';
-  } catch (e) {
-    /* ignore */
-  }
+  // 会话、设置和版本互不依赖，提前并行读取。
+  const sessionRequest = apiGet('/api/session').catch(error=>({error}));
+  const startupRequest = bridge.available() ? bridge.call('get_info') : null;
+  const [sres, info] = await Promise.all([
+    apiGet('/api/settings').catch(()=>({})),
+    apiGet('/api/info').catch(()=>({})),
+  ]);
+  state.settings = sres.settings || {};
+  state.version = info.version || state.version;
+  state.dataDir = info.dataDir || '';
+  const sessionFiles = readSessionFiles(sessionRequest,startupRequest);
 
   outlineView = new OutlineView($('#sidebar-outline'), jumpHeading, chapterAction);
   fileTree = new FileTree($('#sidebar-files'), {
@@ -2686,29 +2817,15 @@ async function init() {
   searchPanel.setRoot(state.workspace);
 
   // 打开启动参数中的文件
-  let info = null;
-  if (bridge.available()) {
-    info = await bridge.call('get_info');
-  }
-  const startupFiles = (info && info.startupFiles) || [];
-  state.ready = true;
-  const openParam = new URLSearchParams(location.search).get('open');
-  if (openParam) startupFiles.push(openParam);
   restoringSession = true;
   let initial, secondary;
   try {
-    const session = await apiGet('/api/session');
-    const saved = session.sessionTabs ? session : state.settings;
-    const items = saved.sessionTabs || [];
+    const {startupFiles,saved,items,dataByIndex} = await sessionFiles;
     for (const [index,item] of items.entries()) {
       if (!item) continue;
       const draft = typeof item.content === 'string';
       if (startupFiles.length && !draft && !item.pinned) continue;
-      let data = null;
-      if (item.path) {
-        try { data = await apiGet('/api/read',{path:item.path,passive:1}); }
-        catch { if (!draft) continue; }
-      }
+      const data = dataByIndex[index];
       if (!data && !draft) continue;
       const t = makeTab({name:item.name,encoding:item.encoding,...data,view:item.view,
         pinned:item.pinned,folded:item.folded});
@@ -2730,8 +2847,9 @@ async function init() {
       const t = await openFile(f,{activate:false});
       if (t && samePath(f,startupFiles[0])) initial = t;
     }
+    if ((initial || state.tabs[0])?.view?.top) await Editor.waitForTheme();
   } catch (e) { toast('恢复上次会话失败：'+e.message); }
-  finally { restoringSession = false; }
+  finally { restoringSession = false; state.ready = true; }
   if (state.tabs.length) {
     activateTab((initial || state.tabs[0]).id);
     if (secondary && secondary!==activeTab()) splitWith(secondary);

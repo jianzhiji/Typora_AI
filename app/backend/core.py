@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import quote, unquote
 
 APP_NAME = "TyporaLite"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.2"
 
 MD_EXTS = {".md", ".markdown", ".mdown", ".mkd", ".mdx", ".txt"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico", ".avif"}
@@ -202,22 +202,23 @@ def list_markdown_files(root: str, limit: int = 5000) -> dict:
         raise FileNotFoundError(str(r))
     files = []
     truncated = False
-    pending = [r]
+    pending = [(str(r), "")]
+    is_junction = getattr(os.path, "isjunction", None)
     while pending and not truncated:
-        folder = pending.pop()
+        folder, prefix = pending.pop()
         try:
             with os.scandir(folder) as entries:
                 for e in entries:
                     if e.name.startswith('.') or e.name in HIDDEN_NAMES or e.is_symlink():
                         continue
                     if e.is_dir(follow_symlinks=False):
-                        if not getattr(os.path, 'isjunction', lambda _: False)(e.path):
-                            pending.append(Path(e.path))
+                        if not is_junction or not is_junction(e.path):
+                            pending.append((e.path, prefix + e.name + "/"))
                         continue
                     if os.path.splitext(e.name)[1].lower() not in MD_EXTS:
                         continue
                     st = e.stat()
-                    files.append(dict(path=e.path, name=e.name, rel=Path(e.path).relative_to(r).as_posix(),
+                    files.append(dict(path=e.path, name=e.name, rel=prefix + e.name,
                                       mtime=st.st_mtime, stamp=st.st_mtime_ns, size=st.st_size))
                     if len(files) >= limit:
                         truncated = True
@@ -243,6 +244,9 @@ def search_files(root: str, query: str, case_sensitive: bool = False, use_regex:
         raise ValueError(f"正则表达式无效：{e}") from e
 
     from .documents import indexed_text
+    # 普通搜索先在全文上排除无匹配文件。正则必须保留逐行的 ^、$ 等边界语义。
+    exact = case_sensitive or q.lower() == q.upper()
+    lower_query = q.lower()
     listing = list_markdown_files(str(r), limit=max_files)
     results = []
     scanned = 0
@@ -255,6 +259,15 @@ def search_files(root: str, query: str, case_sensitive: bool = False, use_regex:
         except OSError:
             continue
         scanned += 1
+        if not use_regex:
+            if exact:
+                if q not in text:
+                    continue
+            elif text.isascii() and q.isascii():
+                if lower_query not in text.lower():
+                    continue
+            elif not pattern.search(text):
+                continue
         for lineno, line in enumerate(text.splitlines(), 1):
             m = pattern.search(line)
             if not m:

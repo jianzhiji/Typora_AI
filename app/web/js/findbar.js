@@ -22,13 +22,14 @@ function loadOptions() {
   }
 }
 
-function isHidden(el) {
-  for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
-    if (n.hidden) return true;
-    const style = getComputedStyle(n);
-    if (style.display === 'none' || style.visibility === 'hidden') return true;
-  }
-  return false;
+function isHidden(el,seen) {
+  if (!el) return false;
+  if (seen.has(el)) return seen.get(el);
+  const style = getComputedStyle(el);
+  const hidden = el.hidden || style.display === 'none' || style.visibility === 'hidden' ||
+    isHidden(el.parentElement,seen);
+  seen.set(el,hidden);
+  return hidden;
 }
 
 function positionInSegments(segments, pos, isEnd) {
@@ -209,6 +210,9 @@ export class FindBar {
 
   close() {
     clearTimeout(this.countTimer);
+    this.textObserver?.disconnect();
+    this.irGroups = null;
+    this.matches = null;
     this.isOpen = false;
     this.el.classList.add('hidden');
     this.vditor.focus();
@@ -296,11 +300,19 @@ export class FindBar {
     return out;
   }
 
-  collectIr(re) {
+  // 连续修改搜索词时复用可见文本与节点位置。DOM 改动后，下一次查询重新建立索引。
+  indexIr() {
     const root = this.vditor.vditor.ir.element;
     if (!root) return [];
+    if (!this.textObserver) {
+      this.textObserver = new MutationObserver(()=>{this.irGroups = null;});
+    }
+    if (this.irGroups && !this.textObserver.takeRecords().length) return this.irGroups;
+    this.textObserver.observe(root, {subtree:true,childList:true,characterData:true,
+      attributeFilter:['class','style','hidden','data-type']});
     const content = root.querySelector(':scope > .vditor-reset') || root;
     const groups = new Map();
+    const visibility = new WeakMap();
     const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, {
       acceptNode: (node) => {
         if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
@@ -310,7 +322,7 @@ export class FindBar {
         if (parent.closest('.vditor-ir__preview, .vditor-ir__marker, .vditor-ir__marker--info, .vditor-copy, script, style')) {
           return NodeFilter.FILTER_REJECT;
         }
-        if (!parent.closest('.chapter-hidden') && isHidden(parent)) return NodeFilter.FILTER_REJECT;
+        if (!parent.closest('.chapter-hidden') && isHidden(parent,visibility)) return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
       },
     });
@@ -327,9 +339,13 @@ export class FindBar {
       group.text += node.nodeValue;
       group.segments.push({ node, start, end: start + node.nodeValue.length });
     }
+    this.irGroups = Array.from(groups.values());
+    return this.irGroups;
+  }
 
+  collectIr(re) {
     const out = [];
-    for (const group of groups.values()) {
+    for (const group of this.indexIr()) {
       if (!group.text) continue;
       re.lastIndex = 0;
       let m;

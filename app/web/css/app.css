@@ -198,6 +198,9 @@ input, select, textarea { font-family: inherit; }
 }
 .menu-item.checked .mi-check { visibility: visible; }
 .menu-item .mi-check svg { width: 13px; height: 13px; }
+.menu-item :is(.mi-check,.mi-arrow) svg {
+  fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round;
+}
 .menu-item .mi-label { flex: 1; overflow: hidden; text-overflow: ellipsis; }
 .menu-item .mi-accel {
   margin-left: 24px;
@@ -230,7 +233,7 @@ input, select, textarea { font-family: inherit; }
 .menu-sub {
   position: absolute;
   top: -6px;
-  left: calc(100% + 2px);
+  left: 100%;
   min-width: 210px;
   padding: 5px;
   background: var(--bg-pop);
@@ -909,6 +912,13 @@ input, select, textarea { font-family: inherit; }
   outline: none;
 }
 .field-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--bg-selected); }
+.sequence-form { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }
+.sequence-form label:last-of-type { grid-column:span 2; }
+.sequence-form .field-input { margin-top:4px; }
+.sequence-form output {
+  grid-column:1/-1; padding:10px 12px; border-radius:8px; background:var(--bg-app);
+  white-space:pre-wrap; color:var(--text-secondary); font-variant-numeric:tabular-nums;
+}
 
 /* 插入表格 */
 .insert-table-fields { display: flex; align-items: center; gap: 18px; padding: 4px 0 2px; }
@@ -1058,6 +1068,13 @@ input[type="range"].range::-webkit-slider-thumb {
 #ctxmenu-root.open-left > .menu-item > .menu-sub { left: auto; right: 100%; }
 #ctxmenu-root.open-left > .menu-item > .mi-arrow { transform: rotate(180deg); }
 #ctxmenu-root .menu-item { height: 28px; }
+#ctxmenu-root .menu-sub { min-width: 156px; }
+#ctxmenu-root > .menu-item { min-height: 0; }
+#ctxmenu-root .menu-sub .menu-item { min-width: max-content; }
+@media (max-height: 655px) {
+  #ctxmenu-root > .menu-item { font-size: 12px; }
+  #ctxmenu-root > .menu-sep { margin-block: 2px; }
+}
 
 /* 关于对话框 */
 .about-hero { display: flex; align-items: center; gap: 14px; padding: 4px 0 14px; }

@@ -215,6 +215,13 @@ function buildMenuItems(items, closeAll, level = 0) {
       const subItems = typeof it.items === 'function' ? it.items() : it.items;
       sub.append(...buildMenuItems(subItems || [], closeAll, level + 1));
       el.appendChild(sub);
+      el.addEventListener('mouseenter', () => {
+        // 菜单靠近底边时将子菜单上移，并让父子菜单的鼠标区域相连。
+        sub.style.top = '';
+        const rect = sub.getBoundingClientRect();
+        const shift = Math.max(6 - rect.top, Math.min(0, innerHeight - 6 - rect.bottom));
+        if (shift) sub.style.top = (sub.offsetTop + shift) + 'px';
+      });
     }
 
     if (enabled && it.type !== 'submenu') {

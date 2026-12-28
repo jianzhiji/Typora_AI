@@ -9,7 +9,7 @@ export class FileTree {
     this.root = '';
     this.expanded = new Set();
     this.cache = new Map();
-    this.loading = new Set();
+    this.loading = new Map();
     this.activePath = '';
     this.pinned = [];
   }
@@ -65,9 +65,8 @@ export class FileTree {
   }
 
   refreshDir(dir) {
-    this.cache.delete(dir);
     this.loading.delete(dir);
-    this.loadDir(dir);
+    return this.loadDir(dir,true);
   }
 
   async expandTo(filePath) {
@@ -96,18 +95,31 @@ export class FileTree {
     if (needsRender) this.render();
   }
 
-  async loadDir(path) {
-    if (this.cache.has(path) || this.loading.has(path)) return;
-    this.loading.add(path);
-    this.render();
+  scheduleRender() {
+    if (this.renderFrame) return;
+    this.renderFrame = requestAnimationFrame(()=>{
+      this.renderFrame = null;
+      this.render();
+    });
+  }
+
+  async loadDir(path, refresh = false) {
+    if ((!refresh && this.cache.has(path)) || this.loading.has(path)) return;
+    const request = Symbol();
+    this.loading.set(path,request);
+    // 刷新期间保留旧节点，合并同一帧内多个目录的返回结果。
+    if (!this.cache.has(path)) this.scheduleRender();
     try {
       const data = await apiGet('/api/tree', { path });
+      if (this.loading.get(path)!==request) return;
       this.cache.set(path, data.children || []);
     } catch (e) {
-      toast('读取目录失败：' + e.message);
+      if (this.loading.get(path)===request) toast('读取目录失败：' + e.message);
     } finally {
-      this.loading.delete(path);
-      this.render();
+      if (this.loading.get(path)===request) {
+        this.loading.delete(path);
+        this.scheduleRender();
+      }
     }
   }
 
@@ -777,6 +789,8 @@ export class OutlineView {
       this.input.value = '';
       this.activeIndex = -1;
     }
+    items.forEach((item,index)=>{item.index=index;});
+    this.visibleItems = null;
     this.items = items;
     if (!same) this.render();
   }

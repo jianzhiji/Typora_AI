@@ -2,18 +2,128 @@
 export const VENDOR_CDN = './vendor/vditor';
 export const THEME_PATH = './themes';
 
-// Vditor 的输入回调、查找和保存都用同一 Lute 实例做 IR → Markdown 转换。
-// 复用它已经读取的 HTML，避免额外读取 DOM。仅在输入完全相同时复用上一次结果。
-function cacheLastConversion(lute) {
+// 输入回调和保存共用最近一次 IR → Markdown 转换。只接受 HTML 完全相同的结果。
+function cacheLastConversion(editor) {
+  const {lute, ir, options} = editor;
   if (typeof lute?.VditorIRDOM2Md !== 'function') return;
   const convert = lute.VditorIRDOM2Md.bind(lute);
   let last = null;
+  let worker, idleTimer, inputTimer, pending;
+  let disabled = typeof Worker === 'undefined';
+
+  function release() {
+    clearTimeout(idleTimer);
+    worker?.terminate();
+    worker = pending = null;
+  }
+  function fallback() {
+    disabled = true;
+    release();
+  }
+  // 长文档只保留一个后台任务。结果不触碰文档状态；调用方仍按完整 HTML 比对，
+  // 切换文档、再次编辑或抢先手动保存时即使任务未完成也能同步得到最新原文。
+  function prepareWorker() {
+    if (worker || disabled) return;
+    try {
+      worker = new Worker(new URL('./markdown-worker.js',import.meta.url));
+      worker.onerror = event=>{event.preventDefault();fallback();};
+      worker.onmessage = ({data})=>{
+        if (typeof data==='string' && pending) last = {html:pending, md:data};
+        pending = null;
+      };
+      worker.postMessage({options:{
+        markdown:options.preview.markdown, inlineDigit:options.preview.math.inlineDigit,
+        emoji:options.hint.emoji, emojiPath:options.hint.emojiPath,
+      }});
+      idleTimer = setTimeout(release, 45000);
+    } catch { fallback(); }
+  }
+  function precompute() {
+    if (!worker || pending || editor.currentMode!=='ir' || ir.composingLock) return;
+    const html = ir.element.innerHTML;
+    if (html.length<60000 || html.length>5000000 || html===last?.html) return;
+    try {
+      pending = html;
+      worker.postMessage({html});
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(release, 45000);
+    } catch { fallback(); }
+  }
+  function queueConversion(event) {
+    clearTimeout(inputTimer);
+    if (!disabled && !event.isComposing && ir.element.childElementCount>=120) {
+      prepareWorker();
+      inputTimer = setTimeout(precompute, 190);
+    }
+  }
+  ir.element.addEventListener('input',queueConversion);
+  ir.element.addEventListener('compositionend',queueConversion);
   lute.VditorIRDOM2Md = (html) => {
     if (last && last.html === html) return last.md;
     const md = convert(html);
     last = { html, md };
     return md;
   };
+}
+
+// 侧栏由 OutlineView 管理。Vditor 在每次输入时还会重建一份隐藏的标题树，
+// 只有文中使用 [TOC] 或启用内置预览 / 大纲时才需要它。
+function skipUnusedOutline(editor) {
+  const outline = editor.outline;
+  if (typeof outline?.render !== 'function') return;
+  const render = outline.render.bind(outline);
+  outline.render = function (e) {
+    if (e.currentMode === 'ir' && !e.options.outline.enable &&
+        e.preview.element.style.display !== 'block' &&
+        !e.ir.element.querySelector('[data-type="toc-block"]')) return '';
+    return render(e);
+  };
+}
+
+// 只缓存从原文首次生成的 IR，不缓存编辑中的 DOM、光标、折叠状态或图片路由。
+// 最多保留四篇，按 UTF-16 估算总计不超过 8 MiB。
+const renderCache = new Map();
+let cachedChars = 0;
+export function forgetDocument(id) {
+  const item = renderCache.get(id);
+  if (item) {
+    cachedChars -= item.md.length + item.html.length;
+    renderCache.delete(id);
+  }
+}
+
+export function loadDocument(vditor, tab) {
+  const md = tab.content || '';
+  const e = vditor.vditor;
+  const convert = e.lute.Md2VditorIRDOM;
+  const previous = renderCache.get(tab.id);
+  forgetDocument(tab.id);
+  const cacheable = md.length >= 4096 && md.length < 4194304 &&
+    e.currentMode === 'ir' && typeof convert === 'function';
+  if (cacheable) {
+    e.lute.Md2VditorIRDOM = function (source) {
+      if (source !== md) return convert.call(this,source);
+      const html = previous?.md === md ? previous.html : convert.call(this,source);
+      const size = md.length + html.length;
+      if (size <= 4194304) {
+        while (renderCache.size >= 4 || cachedChars + size > 4194304)
+          forgetDocument(renderCache.keys().next().value);
+        renderCache.set(tab.id,{md,html});
+        cachedChars += size;
+      }
+      return html;
+    };
+  }
+  try {
+    vditor.setValue(md,true);
+    // setValue(..., true) 已同步建立撤销基线。取消它又排入的无输入回调任务，
+    // 否则 800ms 后会为刚打开、没有修改的文档反向转换一次全文。
+    if (e.currentMode === 'ir' && !e.options.cache.enable && !e.options.counter.enable && !e.devtools) {
+      clearTimeout(e.ir.processTimeoutId);
+    }
+  } finally {
+    if (cacheable) e.lute.Md2VditorIRDOM = convert;
+  }
 }
 
 export function createEditor(host, handlers = {}) {
@@ -83,13 +193,34 @@ export function createEditor(host, handlers = {}) {
       keydown: handlers.onKeydown,
       select: handlers.onSelect,
       after: () => {
-        cacheLastConversion(vditor.vditor.lute);
+        cacheLastConversion(vditor.vditor);
+        skipUnusedOutline(vditor.vditor);
         finish(vditor);
         handlers.onReady && handlers.onReady(vditor);
       },
     });
     setTimeout(() => finish(vditor), 15000);
   });
+}
+
+// 主题样式异步加载，会改变段落高度并触发浏览器滚动锚定。
+// 只在启动时需要恢复阅读位置时等待，加载失败也允许继续打开文档。
+export function waitForTheme() {
+  return Promise.all(['vditorContentTheme','vditorHljsStyle'].map(id => {
+    const link = document.getElementById(id);
+    if (!link || link.sheet) return;
+    return new Promise(resolve => {
+      const done = () => {
+        clearTimeout(timer);
+        link.removeEventListener('load',done);
+        link.removeEventListener('error',done);
+        resolve();
+      };
+      const timer = setTimeout(done,1000);
+      link.addEventListener('load',done);
+      link.addEventListener('error',done);
+    });
+  }));
 }
 
 export function switchMode(vditor, mode) {
@@ -168,9 +299,7 @@ export function extractOutline(vditor) {
     if (!root) return list;
     const pre = root.querySelector(':scope > .vditor-reset') || root;
     pre.querySelectorAll(':scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6').forEach((el) => {
-      const clone = el.cloneNode(true);
-      clone.querySelectorAll('.vditor-ir__marker').forEach((m) => m.remove());
-      const text = (clone.textContent || '').trim();
+      const text = headingText(el).trim();
       if (text) {
         list.push({
           level: Number(el.tagName.slice(1)),
@@ -184,6 +313,15 @@ export function extractOutline(vditor) {
     /* ignore */
   }
   return list;
+}
+
+function headingText(node) {
+  let result = '';
+  for (let child=node.firstChild; child; child=child.nextSibling) {
+    if (child.nodeType===Node.TEXT_NODE) result += child.data;
+    else if (!child.classList?.contains('vditor-ir__marker')) result += headingText(child);
+  }
+  return result;
 }
 
 export function scrollToOutlineItem(vditor, item) {

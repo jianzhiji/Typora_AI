@@ -75,6 +75,18 @@ class DocumentTests(unittest.TestCase):
         doc = core.build_export_html('<img src="C.assets/a%20b.png">', 'test', doc_dir=str(self.root))
         self.assertIn('src="data:image/png;base64,bmV3"', doc)
 
+    def test_search_preserves_line_boundaries_and_case(self):
+        folder = self.root / '开发记录'
+        folder.mkdir()
+        note = folder / 'nested.md'
+        note.write_text('First\nHELLO 中文\nend\n', encoding='utf-8')
+        for query in ['hello', '中文']:
+            hits = core.search_files(self.root, query)['results']
+            self.assertEqual([(h['rel'], h['line']) for h in hits], [('开发记录/nested.md', 2)])
+        self.assertFalse(core.search_files(self.root, 'hello', case_sensitive=True)['results'])
+        self.assertEqual(core.search_files(self.root, '^HELLO 中文$', use_regex=True)['results'][0]['line'], 2)
+        self.assertFalse(core.search_files(self.root, 'HELLO.*end', use_regex=True)['results'])
+
     def test_session_and_search_invalidation(self):
         data = dict(sessionTabs=[dict(content='草稿',view={'top':55})])
         documents.session(data)

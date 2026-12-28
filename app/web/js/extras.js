@@ -29,7 +29,37 @@ const wikiPattern = /\[\[([^\]\n]+)\]\]/g;
 const stem = name=>name.replace(/\.(md|markdown|mdown|mkd|mdx|txt)$/i,'');
 const pathOf = tab=>tab.path.slice(0,Math.max(tab.path.lastIndexOf('/'),tab.path.lastIndexOf('\\')));
 const imageSelector = '[data-type="img"] img, [data-type="html-block"] img, [data-type="html-inline"] img';
-const imgPattern = /^ {0,3}(\x60{3,}|~{3,})[^\n]*\n[\s\S]*?^ {0,3}\1\s*$|\x60[^\x60\n]+\x60|!\[([^\]\n]*)\]\(\s*(?:<([^>\n]+)>|([^\s)]+))(?:\s+["'][^"\n]*["'])?\s*\)|<img\b[^>]*?\bsrc=["']([^"']+)["'][^>]*>/gim;
+const imgPattern = /^ {0,3}(\x60{3,}|~{3,})[^\n]*\n[\s\S]*?^ {0,3}\1\s*$|\x60[^\x60\n]+\x60|!\[([^\]\n]*)\]\(\s*(?:<([^>\n]+)>|((?:[^\s()]|\([^()\n]*\))+))(?:\s+("[^"\n]*"|'[^'\n]*'))?\s*\)|(<img\b(?:[^>"']|"[^"]*"|'[^']*')*>)/gim;
+
+function parseImage(tag) {
+  // 模板内容不会挂入页面。行内预览只复制图片地址、文字和尺寸。
+  const template=document.createElement('template');
+  template.innerHTML=tag;
+  return template.content.querySelector('img[src]');
+}
+
+export function previewInlineImage(code) {
+  const tag=code.textContent.trim();
+  const old=code.parentElement.querySelector('img.inline-picture');
+  const source=/^<img\s/i.test(tag) && parseImage(tag);
+  if (!source) return old?.remove();
+  const img=new Image();
+  img.className='vditor-ir__preview inline-picture';
+  img.contentEditable='false';
+  img.alt=source.alt;
+  img.title=source.title;
+  img.style.zoom=source.style.zoom;
+  if (source.hasAttribute('width')) img.width=source.width;
+  img.src=source.getAttribute('src');
+  if (old) old.replaceWith(img);
+  else code.after(img);
+}
+
+function imageZoom(img) {
+  const zoom=img.style.zoom;
+  if (!zoom) return null;
+  return Math.round(parseFloat(zoom)*(zoom.endsWith('%') ? 1 : 100)) || null;
+}
 
 export function setupExtras({vditor,state,activeTab,getEditorMarkdown,applyText,openFile,copyText,insertSnippet,
                              escapeHtml,handleLinkClick,restoreImagePaths}) {
@@ -120,25 +150,66 @@ export function setupExtras({vditor,state,activeTab,getEditorMarkdown,applyText,
     ]});
   }
 
-  function changeImage(img,patch) {
+  function locateImage(img) {
     const md=getEditorMarkdown();
-    const i=Array.from(ir.querySelectorAll(imageSelector)).indexOf(img);
-    const tokens=Array.from(md.matchAll(imgPattern)).filter(m=>m[3]||m[4]||m[5]);
-    const token=tokens[i];
-    const url=token && (token[3]||token[4]||token[5]);
-    const actual=restoreImagePaths(img.getAttribute('src'));
-    if (!token || url.replace(/&amp;/g,'&').replace(/\\/g,'/')!==actual.replace(/\\/g,'/'))
-      return toast('无法准确定位图片，请在源码中修改');
+    const normalize=src=>(src||'').replace(/^file:\/\/\//i,'').replace(/\\/g,'/').replace(/ /g,'%20');
+    const source=n=>normalize(n.dataset.rawSrc || restoreImagePaths(n.getAttribute('src')));
+    const path=source(img);
+    const images=Array.from(ir.querySelectorAll(imageSelector)).filter(n=>source(n)===path);
+    const tokens=[];
+    for (const token of md.matchAll(imgPattern)) {
+      if (!token[3] && !token[4] && !token[6]) continue;
+      const html=token[6] && parseImage(token[6]);
+      const url=html ? html.getAttribute('src') : (token[3]||token[4]||'').replace(/&amp;/g,'&');
+      if (normalize(url)===path) tokens.push({md,token,html,url});
+    }
+    const item=tokens[images.indexOf(img)];
+    if (item && images.length===tokens.length) return item;
+    toast('无法准确定位图片，请在源码中修改');
+  }
+
+  function changeImage(img,patch) {
+    const item=locateImage(img);
+    if (!item) return;
+    const {md,token,html,url}=item;
     let replacement;
-    if (patch.width) {
-      if (token[5]) {
-        replacement=token[0].replace(/\s+(?:width|height)=(?:"[^"]*"|'[^']*'|[^\s>]+)/gi,'')
-          .replace(/^<img/i,'<img width="'+patch.width+'"');
-      } else replacement='<img src="'+escapeHtml(url)+'" alt="'+escapeHtml(token[2])+'" width="'+patch.width+'">';
-    } else if (token[5]) {
-      replacement=token[0].replace(/(\bsrc=["'])[^"']+/i,(_,start)=>start+patch.src);
-    } else replacement=token[0].replace(/(\]\(\s*<?)[^>\s)]+/,(_,start)=>start+patch.src);
+    if (patch.src && !html) {
+      const start=token[0].indexOf('](')+2;
+      replacement=token[0].slice(0,start)+token[0].slice(start).replace(token[3]||token[4],()=>patch.src);
+    } else {
+      const tag=html || parseImage('<img src="'+escapeHtml(url)+'" alt="'+escapeHtml(token[2])+'">');
+      if (!html && token[5]) tag.title=token[5].slice(1,-1);
+      if (patch.src) tag.setAttribute('src',patch.src);
+      else {
+        // 固定宽度与缩放互斥，避免拖拽后再次叠加比例。
+        for (const name of ['width','height','zoom']) {
+          tag.removeAttribute(name);
+          tag.style.removeProperty(name);
+        }
+        if (patch.width) tag.width=patch.width;
+        const style=tag.style.cssText+(patch.zoom ? 'zoom:'+patch.zoom+'%;' : '');
+        if (style) tag.setAttribute('style',style);
+        else tag.removeAttribute('style');
+      }
+      replacement=tag.outerHTML.replace(/>$/,' />');
+    }
     applyText(md.slice(0,token.index)+replacement+md.slice(token.index+token[0].length));
+  }
+
+  function customZoom(img) {
+    const form=document.createElement('form');
+    form.innerHTML='<label>相对原图的比例（1% – 500%）<input class="field-input" type="number" min="1" max="500" required></label>';
+    const input=form.querySelector('input');
+    input.value=imageZoom(img) || 100;
+    const apply=()=>{
+      if (!form.reportValidity()) return false;
+      changeImage(img,{zoom:input.valueAsNumber});
+    };
+    const modal=openModal({title:'自定义图片缩放',body:form,width:360,footer:[
+      {label:'取消'},{label:'应用',className:'primary',onClick:apply}
+    ]});
+    form.onsubmit=e=>{e.preventDefault();if (apply()!==false) modal.close();};
+    input.focus(); input.select();
   }
 
   function replaceImage(img) {
@@ -192,12 +263,13 @@ export function setupExtras({vditor,state,activeTab,getEditorMarkdown,applyText,
   grip.onpointerdown=e=>{
     e.preventDefault();
     const r=target.getBoundingClientRect();
-    drag={x:e.clientX,width:r.width,style:target.style.width};
+    drag={x:e.clientX,width:r.width,style:target.style.width,zoom:target.style.zoom};
     grip.setPointerCapture(e.pointerId);
   };
   grip.onpointermove=e=>{
     if (!drag) return;
     drag.next=Math.max(24,Math.min(ir.clientWidth,Math.round(drag.width+e.clientX-drag.x)));
+    target.style.zoom='1';
     target.style.width=drag.next+'px';
     const r=target.getBoundingClientRect();
     grip.style.left=r.right-14+'px';
@@ -206,6 +278,7 @@ export function setupExtras({vditor,state,activeTab,getEditorMarkdown,applyText,
   grip.onpointercancel=grip.onpointerup=e=>{
     if (!drag) return;
     target.style.width=drag.style;
+    target.style.zoom=drag.zoom;
     if (drag.next && e.type==='pointerup') changeImage(target,{width:drag.next});
     drag=null;hide();
   };
@@ -214,11 +287,25 @@ export function setupExtras({vditor,state,activeTab,getEditorMarkdown,applyText,
     const img=e.target;
     if (!img.matches(imageSelector)) return;
     e.preventDefault(); e.stopImmediatePropagation();
+    hide();
+    const zoom=imageZoom(img);
     showContextMenu(e.clientX,e.clientY,[
       {label:'预览图片',action:()=>preview(img)},
+      {type:'submenu',label:'缩放图片',accel:zoom ? zoom+'%' : '',items:[
+        ...[25,33,50,67,75,100,125,150,200].map(n=>({
+          type:'check',label:n+'%',checked:zoom===n,action:()=>changeImage(img,{zoom:n})
+        })),
+        {type:'sep'},
+        {label:'自定义比例…',action:()=>customZoom(img)}
+      ]},
+      {label:'恢复原始大小',action:()=>changeImage(img,{zoom:null}),
+        enabled:!!(zoom || img.hasAttribute('width') || img.hasAttribute('height') || img.style.width || img.style.height)},
       {label:'替换图片…',action:()=>replaceImage(img)},
+      {type:'sep'},
       {label:'复制图片',action:()=>copyImage(img)},
       {label:'复制图片路径',action:()=>copyText(restoreImagePaths(img.getAttribute('src')))},
+      {label:'复制图片标记',action:()=>{const item=locateImage(img);if (item) copyText(item.token[0]);}},
+      {type:'sep'},
       {label:'图片资源管理…',action:run(manageImages)}
     ]);
   },true);
